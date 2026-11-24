@@ -44,7 +44,7 @@ export class VorqError extends Error {
   readonly type: string | null;
   /**
    * The wire `error.code`, a discriminator inside one `type`
-   * (`"insufficient_balance"` on a withdrawal over `available`), or `null`.
+   * (`"invalid_sign_in"` on a refused sign-in), or `null`.
    */
   readonly code: string | null;
   /** `x-request-id` off the response that carried this error. */
@@ -69,7 +69,7 @@ export class VorqError extends Error {
   }
 }
 
-/** Bad or missing session token (401). */
+/** A missing or refused `SIGN-IN-WITH-X` header (401, `invalid_sign_in`). */
 export class AuthenticationError extends VorqError {}
 
 /**

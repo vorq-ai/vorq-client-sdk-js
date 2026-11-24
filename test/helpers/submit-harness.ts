@@ -79,19 +79,18 @@ export const balanceBody = (available: number | bigint, reserved: number | bigin
   reserved: usd(reserved),
   available: usd(available),
   deposit_fee: usd(DEPOSIT_FEE),
+  exit_at: null,
 });
 
 /**
  * The node's money routes over one in-memory balance, recording every deposit
- * and withdrawal body. A deposit credits its `value` less `DEPOSIT_FEE`; a
- * withdrawal over what is available answers `409`, code `insufficient_balance`.
+ * body. A deposit credits its `value` less `DEPOSIT_FEE`.
  */
 export function ledger(available: number | bigint = 1_000_000_000) {
   const state = { available: BigInt(available) };
   const deposits: Record<string, unknown>[] = [];
-  const withdrawals: Record<string, unknown>[] = [];
   const routes: Route[] = [
-    [/\/v1\/balance\?/, () => json(balanceBody(state.available))],
+    [/\/v1\/balance$/, () => json(balanceBody(state.available))],
     [
       /\/v1\/deposits$/,
       (_n, body) => {
@@ -100,23 +99,8 @@ export function ledger(available: number | bigint = 1_000_000_000) {
         return json(balanceBody(state.available));
       },
     ],
-    [
-      /\/v1\/withdrawals$/,
-      (_n, body) => {
-        withdrawals.push(body as Record<string, unknown>);
-        const amount = parseUsd((body as { amount: string }).amount, 6);
-        if (amount > state.available) {
-          return json(
-            { error: { message: "short", type: "invalid_request_error", code: "insufficient_balance" } },
-            409,
-          );
-        }
-        state.available -= amount;
-        return json(balanceBody(state.available));
-      },
-    ],
   ];
-  return { state, deposits, withdrawals, routes };
+  return { state, deposits, routes };
 }
 
 /**
@@ -262,12 +246,10 @@ export const marketRoute = (candidates?: unknown[]): Route => [
 
 /** The routes every submit needs before it reaches POST /v1/jobs. */
 export const baseRoutes = (providerBoxKey: string | null = RECIPIENT_PUBLIC): Route[] => [
-  [/\/auth\/nonce/, () => json({ nonce: "n", chain_id: 84532 })],
-  [/\/auth\/session/, () => json({ token: "t", expires_at: 4102444800 })],
   [/\/evm\/chain/, () => json(CHAIN)],
   [/\/v1\/models/, () => json(MODELS)],
   [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, box_key: providerBoxKey })],
-  [/\/v1\/balance\?/, () => json(balanceBody(1_000_000_000))],
+  [/\/v1\/balance$/, () => json(balanceBody(1_000_000_000))],
   marketRoute(),
 ];
 
@@ -298,6 +280,9 @@ export function client(
     client: new Client({
       baseUrl: "http://node",
       signer: new PrivateKeySigner(KEY),
+      // `node` is a single-label host, which EIP-4361 cannot name; the gated
+      // doors ride a pre-signed header instead (signing is `client.test.ts`'s).
+      signInHeader: TEST_SIGN_IN,
       cipher: new SealedBoxCipher(RESULT_KEY),
       fetch: impl,
       ...options,
@@ -306,8 +291,27 @@ export function client(
 }
 
 /**
- * A client over one hand-written `fetch`, with a pre-minted session token so no
- * handshake stands between the test and the call under it.
+ * A pre-signed `SIGN-IN-WITH-X` value good until 2100, for a keyless client.
+ * The fake routes never verify it; what a test checks is that it is sent.
+ */
+export const TEST_SIGN_IN = Buffer.from(
+  JSON.stringify({
+    domain: "node",
+    address: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+    uri: "http://node",
+    version: "1",
+    chainId: "eip155:84532",
+    type: "eip191",
+    nonce: "testnonce0001",
+    issuedAt: "2099-12-31T23:00:00.000Z",
+    expirationTime: "2100-01-01T00:00:00.000Z",
+    signature: "0x00",
+  }),
+).toString("base64");
+
+/**
+ * A client over one hand-written `fetch`, with a pre-signed header so no
+ * signature stands between the test and the call under it.
  *
  * The routing table above is what a submission needs — five routes before it
  * reaches `POST /v1/jobs`. A single-door test wants the opposite: every request
@@ -320,7 +324,8 @@ export function clientWithFetch(
   const impl = vi.fn(async (url: string | URL, init: RequestInit = {}) =>
     handler(String(url), init),
   );
-  return Client.fromSessionToken("vorq_sess_test", {
+  return new Client({
+    signInHeader: TEST_SIGN_IN,
     baseUrl: "http://node",
     fetch: impl as unknown as typeof globalThis.fetch,
     ...options,

@@ -10,7 +10,7 @@
  * through the package a caller already has installed, which is the only way to
  * see the compat transport meet a real coordinator. Nothing here calls the
  * `Client` to do the inference work — the client exists to be handed to
- * `sealingFetch` and to mint the session whose length is printed below.
+ * `sealingFetch` and to sign the header whose length is printed below.
  *
  * **Two different base URLs, on purpose.** `new OpenAI({baseURL})` carries the
  * `/v1` the package builds its paths from; `sealingFetch` takes the bare
@@ -65,10 +65,9 @@ const signer = new PrivateKeySigner();
 const cipher = await deriveResultCipher(signer);
 const client = new Client({ baseUrl, signer, cipher });
 
-await client.ensureSession();
-// The length, never the token: a smoke run's output is what gets pasted into an
-// issue, and sixteen characters of a live session token is sixteen too many.
-console.log("session   :", client.sessionToken ? `ok, ${client.sessionToken.length} chars` : "none");
+// The length, never the header: a smoke run's output is what gets pasted into an
+// issue, and a live sign-in is reusable until it expires.
+console.log("sign-in   :", `ok, ${(await client.signIn()).length} chars`);
 console.log("wallet    :", signer.address);
 console.log("result key:", cipher.publicKey);
 

@@ -5,7 +5,7 @@ import {
   ValidationError,
   VorqError,
 } from "../src/errors.js";
-import { DEFAULT_TIMEOUT_MS, Transport } from "../src/transport.js";
+import { DEFAULT_TIMEOUT_MS, Transport, signedDoor } from "../src/transport.js";
 
 /** A fetch stub that answers a scripted queue and records what it was asked. */
 function scripted(responses: Response[]) {
@@ -56,22 +56,51 @@ describe("Transport", () => {
     expect(calls[0]!.url).toBe("http://node.test/key");
   });
 
-  it("attaches the bearer token when a token is held, and omits it when not", async () => {
-    const { transport, calls } = build([ok()], { hooks: { token: () => "vorq_sess_abc" } });
+  it("sends SIGN-IN-WITH-X on a gated door and on nothing else", async () => {
+    const signIn = vi.fn(async () => "aGVhZGVy");
+    const { transport, calls } = build([ok(), ok(), ok(), ok()], { hooks: { signIn } });
+    await transport.request("GET", "/v1/balance");
+    await transport.request("GET", "/v1/files/file_1/content");
     await transport.request("GET", "/v1/models");
-    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer vorq_sess_abc");
-
-    const bare = build([ok()]);
-    await bare.transport.request("GET", "/v1/models");
-    expect(new Headers(bare.calls[0]!.init.headers).get("authorization")).toBeNull();
+    await transport.request("POST", "/v1/jobs");
+    const headerOf = (i: number) => new Headers(calls[i]!.init.headers).get("sign-in-with-x");
+    expect([headerOf(0), headerOf(1), headerOf(2), headerOf(3)]).toEqual([
+      "aGVhZGVy",
+      "aGVhZGVy",
+      null,
+      null,
+    ]);
+    // A public read does not even ask for the header, so it never prompts a wallet.
+    expect(signIn).toHaveBeenCalledTimes(2);
+    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBeNull();
   });
 
-  it("calls ensureSession before every request", async () => {
-    const ensureSession = vi.fn(async () => {});
-    const { transport } = build([ok(), ok()], { hooks: { ensureSession } });
-    await transport.request("GET", "/v1/models");
-    await transport.request("GET", "/v1/models");
-    expect(ensureSession).toHaveBeenCalledTimes(2);
+  it("knows the gated doors by method and path", () => {
+    for (const [method, path] of [
+      ["GET", "/v1/balance"],
+      ["POST", "/v1/deposits"],
+      ["POST", "/v1/files"],
+      ["GET", "/v1/files/f"],
+      ["GET", "/v1/files/f/content"],
+      ["POST", "/v1/batches"],
+      ["GET", "/v1/batches"],
+      ["GET", "/v1/batches/b"],
+      ["POST", "/v1/batches/b/cancel"],
+    ] as const) {
+      expect(signedDoor(method, path)).toBe(true);
+    }
+    for (const [method, path] of [
+      ["GET", "/evm/chain"],
+      ["GET", "/evm/jobs"],
+      ["GET", "/v1/jobs/0x1"],
+      ["POST", "/v1/jobs"],
+      ["POST", "/v1/jobs/0x1/cancel"],
+      ["GET", "/v1/files"],
+      ["GET", "/v1/files/"],
+      ["POST", "/v1/balance"],
+    ] as const) {
+      expect(signedDoor(method, path)).toBe(false);
+    }
   });
 
   it("retries only when x-vorq-retryable is true", async () => {
@@ -120,84 +149,85 @@ describe("Transport", () => {
   });
 
   /**
-   * A rotating session: `reauthorize` swaps the token the way the `Client` will,
-   * so the retry can be shown to go out with the *new* credential. Without that,
-   * a re-mint that changed nothing is indistinguishable from a working one.
+   * A re-signing client: `signInRefused` swaps the header the way the `Client`
+   * does, so the retry can be shown to go out with the *new* one.
    */
-  function rotatingSession() {
-    let token = "old";
-    const reauthorize = vi.fn(async () => {
-      token = "new";
+  function resigning() {
+    let header = "old";
+    const signInRefused = vi.fn(async () => {
+      header = "new";
       return true;
     });
-    return { reauthorize, hooks: { reauthorize, token: () => token } };
+    return { signInRefused, hooks: { signInRefused, signIn: async () => header } };
   }
 
-  const authOf = (call: { init: RequestInit }) =>
-    new Headers(call.init.headers).get("authorization");
+  const refused = () =>
+    fail(401, { error: { message: "expired", type: "authentication", code: "invalid_sign_in" } });
+  const signInOf = (call: { init: RequestInit }) =>
+    new Headers(call.init.headers).get("sign-in-with-x");
 
-  it("re-mints the session on a 401 exactly once, then retries with the new token", async () => {
-    const { reauthorize, hooks } = rotatingSession();
-    const { transport, calls } = build(
-      [fail(401, { error: { message: "expired" } }), ok()],
-      { hooks },
-    );
-    const resp = await transport.request("GET", "/v1/jobs/0x1");
+  it("re-signs on a 401 invalid_sign_in exactly once, then retries with the new header", async () => {
+    const { signInRefused, hooks } = resigning();
+    const { transport, calls } = build([refused(), ok()], { hooks });
+    const resp = await transport.request("GET", "/v1/balance");
     expect(resp.status).toBe(200);
-    expect(reauthorize).toHaveBeenCalledTimes(1);
-    expect(calls).toHaveLength(2);
-    // The retry is only worth making if it carries the re-minted credential.
-    expect(authOf(calls[0]!)).toBe("Bearer old");
-    expect(authOf(calls[1]!)).toBe("Bearer new");
+    expect(signInRefused).toHaveBeenCalledTimes(1);
+    expect(signInRefused).toHaveBeenCalledWith("old");
+    expect(signInOf(calls[0]!)).toBe("old");
+    expect(signInOf(calls[1]!)).toBe("new");
   });
 
-  it("re-mints a 401 even for a call that opted out of retries", async () => {
-    // No job was created, so re-authing a submission duplicates nothing.
-    const { reauthorize, hooks } = rotatingSession();
-    const { transport, calls } = build([fail(401, { error: { message: "expired" } }), ok()], {
-      hooks,
-    });
-    await expect(transport.request("POST", "/v1/jobs", { retry: false })).resolves.toBeTruthy();
-    expect(reauthorize).toHaveBeenCalledTimes(1);
-    expect(authOf(calls[1]!)).toBe("Bearer new");
+  it("re-signs a 401 even for a call that opted out of retries", async () => {
+    // The door refused the request before reading its body, so nothing happened.
+    const { signInRefused, hooks } = resigning();
+    const { transport, calls } = build([refused(), ok()], { hooks });
+    await expect(
+      transport.request("POST", "/v1/deposits", { retry: false }),
+    ).resolves.toBeTruthy();
+    expect(signInRefused).toHaveBeenCalledTimes(1);
+    expect(signInOf(calls[1]!)).toBe("new");
   });
 
-  it("raises on a second 401 rather than re-minting again", async () => {
-    const { reauthorize, hooks } = rotatingSession();
-    const { transport, calls } = build(
-      [fail(401, { error: { message: "expired" } }), fail(401, { error: { message: "still" } })],
-      { hooks },
-    );
-    await expect(transport.request("GET", "/v1/jobs/0x1")).rejects.toBeInstanceOf(
+  it("raises on a second 401 rather than re-signing again", async () => {
+    const { signInRefused, hooks } = resigning();
+    const { transport, calls } = build([refused(), refused()], { hooks });
+    await expect(transport.request("GET", "/v1/balance")).rejects.toBeInstanceOf(
       AuthenticationError,
     );
-    expect(reauthorize).toHaveBeenCalledTimes(1);
+    expect(signInRefused).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(2);
-    // The one re-mint did reach the wire; the second 401 is the token being
-    // refused, not the transport replaying a stale one.
-    expect(authOf(calls[1]!)).toBe("Bearer new");
+    expect(signInOf(calls[1]!)).toBe("new");
   });
 
-  it("re-mints again on a later request: the one-shot flag is per call, not per client", async () => {
-    const { reauthorize, hooks } = rotatingSession();
-    const { transport, calls } = build(
-      [
-        fail(401, { error: { message: "expired" } }),
-        ok(),
-        fail(401, { error: { message: "expired again" } }),
-        ok(),
-      ],
-      { hooks },
-    );
-    await transport.request("GET", "/v1/jobs/0x1");
-    await transport.request("GET", "/v1/jobs/0x2");
-    expect(reauthorize).toHaveBeenCalledTimes(2);
+  it("re-signs again on a later request: the one-shot flag is per call, not per client", async () => {
+    const { signInRefused, hooks } = resigning();
+    const { transport, calls } = build([refused(), ok(), refused(), ok()], { hooks });
+    await transport.request("GET", "/v1/balance");
+    await transport.request("GET", "/v1/balance");
+    expect(signInRefused).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(4);
   });
 
-  it("raises a 401 unchanged when there is no signer to re-mint with", async () => {
-    const { transport, calls } = build([fail(401, { error: { message: "expired" } })]);
-    await expect(transport.request("GET", "/v1/jobs/0x1")).rejects.toBeInstanceOf(
+  it("does not re-sign a 401 with another code, or a 401 on a public door", async () => {
+    const { signInRefused, hooks } = resigning();
+    const other = build([fail(401, { error: { message: "no", code: "other" } })], { hooks });
+    await expect(other.transport.request("GET", "/v1/balance")).rejects.toBeInstanceOf(
+      AuthenticationError,
+    );
+    const open = build([refused()], { hooks });
+    await expect(open.transport.request("GET", "/v1/jobs/0x1")).rejects.toBeInstanceOf(
+      AuthenticationError,
+    );
+    expect(signInRefused).not.toHaveBeenCalled();
+    expect(other.calls).toHaveLength(1);
+    expect(open.calls).toHaveLength(1);
+  });
+
+  it("lets the 401 stand when the hook declines", async () => {
+    const { transport, calls } = build([refused()], {
+      hooks: { signIn: async () => "h", signInRefused: async () => false },
+    });
+    await expect(transport.request("GET", "/v1/balance")).rejects.toBeInstanceOf(
       AuthenticationError,
     );
     expect(calls).toHaveLength(1);
@@ -327,15 +357,18 @@ describe("discarded responses", () => {
     expect(first.state.cancelled).toBe(true);
   });
 
-  it("cancels the body of the 401 it re-mints past", async () => {
-    const reauthorize = vi.fn(async () => true);
-    const expired = tracked(401);
-    const { transport } = build([expired.response, ok()], {
-      hooks: { reauthorize, token: () => "t" },
+  it("reads the body of the 401 it re-signs past, so nothing holds the connection", async () => {
+    const signInRefused = vi.fn(async () => true);
+    const expired = new Response(
+      JSON.stringify({ error: { message: "expired", code: "invalid_sign_in" } }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+    const { transport } = build([expired, ok()], {
+      hooks: { signInRefused, signIn: async () => "h" },
     });
-    await transport.request("GET", "/v1/jobs/0x1");
-    expect(reauthorize).toHaveBeenCalledTimes(1);
-    expect(expired.state.cancelled).toBe(true);
+    await transport.request("GET", "/v1/balance");
+    expect(signInRefused).toHaveBeenCalledTimes(1);
+    expect(expired.bodyUsed).toBe(true);
   });
 
   it("leaves the body of the response it raises from intact, so the error reads", async () => {
@@ -346,34 +379,3 @@ describe("discarded responses", () => {
   });
 });
 
-describe("the stale token handed to reauthorize", () => {
-  it("is the credential this request actually sent", async () => {
-    // The client uses it to tell "my token was refused" from "somebody else
-    // already rotated it while I was in flight". Without the argument the hook
-    // can only read the client's *current* token, which is the rotated one.
-    const seen: Array<string | null> = [];
-    const reauthorize = vi.fn(async (stale: string | null) => {
-      seen.push(stale);
-      return true;
-    });
-    const { transport } = build([fail(401, { error: { message: "expired" } }), ok()], {
-      hooks: { reauthorize, token: () => "vorq_sess_mine" },
-    });
-    await transport.request("GET", "/v1/jobs/0x1");
-    expect(seen).toEqual(["vorq_sess_mine"]);
-  });
-
-  it("is null when the request carried no token at all", async () => {
-    const seen: Array<string | null> = [];
-    const { transport } = build([fail(401, { error: { message: "expired" } }), ok()], {
-      hooks: {
-        reauthorize: async (stale) => {
-          seen.push(stale);
-          return true;
-        },
-      },
-    });
-    await transport.request("GET", "/v1/jobs/0x1");
-    expect(seen).toEqual([null]);
-  });
-});

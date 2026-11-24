@@ -9,9 +9,6 @@ import {
   OrderTerms,
   RATE_SCALE,
   RECEIVE_AUTHORIZATION_TYPES,
-  SESSION_DOMAIN,
-  sessionDomain,
-  SESSION_TYPES,
   capFor,
   orderDomain,
   parseCeiling,
@@ -106,28 +103,6 @@ describe("ChainContext.fromWire", () => {
 describe("the domains", () => {
   const ctx = ChainContext.fromWire(WIRE);
 
-  it("binds the session domain to the given chain and gives it no verifyingContract", () => {
-    expect(sessionDomain(ctx.chainId)).toEqual({ name: "VORQ Session", version: "1", chainId: ctx.chainId });
-    expect(SESSION_DOMAIN).toEqual({ name: "VORQ Session", version: "1" });
-    expect(sessionDomain(ctx.chainId)).not.toHaveProperty("verifyingContract");
-    // Frozen for the same reason `ChainContext` is: this object is handed to
-    // every signer and one caller mutating it in place would silently re-domain
-    // every later login. `as const` is a compile-time promise only, and the two
-    // places this reaches — a wallet's JSON payload and viem's local signer —
-    // are both plain JavaScript. Asserted as a *write*, not as
-    // `Object.isFrozen`: what matters is that the mutation fails.
-    expect(() => {
-      (SESSION_DOMAIN as unknown as { chainId: number }).chainId = 8453;
-    }).toThrowError(TypeError);
-    expect(() => {
-      (SESSION_DOMAIN as unknown as { verifyingContract?: string }).verifyingContract = `0x${"11".repeat(20)}`;
-    }).toThrowError(TypeError);
-    expect(() => {
-      (sessionDomain(ctx.chainId) as { chainId: number }).chainId = 8453;
-    }).toThrowError(TypeError);
-    expect(sessionDomain(ctx.chainId).chainId).toBe(ctx.chainId);
-  });
-
   it("names the two registries differently and points each at its own contract", () => {
     expect(orderDomain(ctx)).toEqual({
       name: "VORQ Jobs",
@@ -193,9 +168,10 @@ function structsOf(name: string): Record<string, Array<{ name: string; type: str
 }
 
 describe("the signed types, against the contract-generated vectors", () => {
-  it("Order is the nine members the contract hashes — no taskCid, no job id, no result key", () => {
+  it("Order is the owner and the nine terms the contract hashes — no taskCid, no job id, no result key", () => {
     expect(ORDER_TYPES.Order).toEqual(structsOf("order-designated").Order);
-    expect(ORDER_TYPES.Order).toHaveLength(9);
+    expect(ORDER_TYPES.Order).toHaveLength(10);
+    expect(ORDER_TYPES.Order[0]).toEqual({ name: "owner", type: "address" });
   });
 
   it("Cancel is jobId then issuedAt", () => {
@@ -205,10 +181,6 @@ describe("the signed types, against the contract-generated vectors", () => {
   it("ReceiveWithAuthorization is the token's own six members, in its order", () => {
     // Whole-map, not per-struct: a second struct, or a missing one, has to fail too.
     expect(RECEIVE_AUTHORIZATION_TYPES).toEqual(structsOf("payment-authorization"));
-  });
-
-  it("VorqSession is the address and the coordinator's nonce", () => {
-    expect(SESSION_TYPES.VorqSession).toEqual(structsOf("session").VorqSession);
   });
 });
 
@@ -222,11 +194,13 @@ const terms = (over: Partial<ConstructorParameters<typeof OrderTerms>[0]> = {}) 
   });
 
 describe("OrderTerms", () => {
-  it("keeps the nine signed members and nothing else", () => {
-    // The contract's Order has no taskCid and no job id. A tenth member here
-    // would be signed into a digest the chain does not compute.
-    expect(Object.keys(terms().message())).toEqual([
-      "c", "modelId", "slaSecs", "rateIn", "rateOut",
+  it("signs the owner and the nine terms and nothing else", () => {
+    // The contract's Order has no taskCid and no job id. An eleventh member
+    // here would be signed into a digest the chain does not compute.
+    const owner = `0x${"ab".repeat(20)}` as const;
+    expect(terms().message(owner).owner).toBe(owner);
+    expect(Object.keys(terms().message(owner))).toEqual([
+      "owner", "c", "modelId", "slaSecs", "rateIn", "rateOut",
       "unitsIn", "unitsOut", "designated", "expiresAt",
     ]);
   });

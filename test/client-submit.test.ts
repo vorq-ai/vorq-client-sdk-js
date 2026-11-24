@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { recoverTypedDataAddress, type Hex } from "viem";
+import { toFunctionSelector, type Address, type Hex } from "viem";
 import {
   Client,
   MAX_EXPIRY_SECONDS,
@@ -9,13 +9,12 @@ import {
 import { PrivateKeySigner } from "../src/signer/private-key.js";
 import { SealedBoxCipher, deriveResultCipher } from "../src/crypto/cipher.js";
 import {
+  AuthenticationError,
   EscrowKeyUnverified,
   InsufficientBalance,
-  StateConflictError,
   ValidationError,
   VorqError,
 } from "../src/errors.js";
-import { WITHDRAW_TYPES, orderDomain } from "../src/terms.js";
 import { INLINE_MAX_BYTES } from "../src/crypto/domains.js";
 import { sealOpen } from "../src/crypto/sealed-box.js";
 import {
@@ -669,7 +668,7 @@ describe("the quote", () => {
 });
 
 describe("the prepaid balance", () => {
-  it("balance() reads GET /v1/balance for the signer", async () => {
+  it("balance() reads GET /v1/balance, scoped to the sign-in rather than a query", async () => {
     const money = ledger(1_500_000);
     const { client: c, calls } = client([...money.routes, ...baseRoutes()]);
     expect(await c.balance()).toEqual({
@@ -678,14 +677,15 @@ describe("the prepaid balance", () => {
       reserved: "0",
       available: "1.5",
       depositFee: "0.002",
+      exitAt: null,
     });
     const read = calls.find((call) => call.url.includes("/v1/balance"))!;
-    expect(new URL(read.url).searchParams.get("owner")).toBe(SIGNER_ADDRESS);
+    expect(new URL(read.url).search).toBe("");
   });
 
   it("balance() refuses a figure that is not a USD string", async () => {
     const { client: c } = client([
-      [/\/v1\/balance\?/, () => json({ ...balanceBody(5), available: 5 })],
+      [/\/v1\/balance$/, () => json({ ...balanceBody(5), available: 5 })],
       ...baseRoutes(),
     ]);
     await expect(c.balance()).rejects.toThrow(/available is not a USD decimal string/);
@@ -711,58 +711,63 @@ describe("the prepaid balance", () => {
     },
   );
 
-  it("withdraw(amount) signs Withdraw(amount, issuedAt) on the JobRegistry's domain", async () => {
-    const money = ledger(3_000_000);
-    const { client: c } = client([...money.routes, ...baseRoutes()]);
-    const before = Math.floor(Date.now() / 1000);
-    const after = await c.withdraw("1.25");
-    expect(after.available).toBe("1.75");
-    const body = money.withdrawals[0] as { owner: string; amount: string; issued_at: number; signature: Hex };
-    expect(Object.keys(body)).toEqual(["owner", "amount", "issued_at", "signature"]);
-    expect(body.owner).toBe(SIGNER_ADDRESS);
-    expect(body.amount).toBe("1.25");
-    expect(body.issued_at).toBeGreaterThanOrEqual(before);
-    const ctx = await c.chainContext();
-    const recovered = await recoverTypedDataAddress({
-      domain: orderDomain(ctx),
-      types: WITHDRAW_TYPES,
-      primaryType: "Withdraw",
-      message: { amount: 1_250_000n, issuedAt: BigInt(body.issued_at) },
-      signature: body.signature,
+  it("requestWithdrawCall() is JobRegistry.requestWithdraw() for the owner to send", async () => {
+    const { client: c } = client(baseRoutes());
+    const call = await c.requestWithdrawCall();
+    expect(toFunctionSelector("requestWithdraw()")).toBe("0xb3423eec");
+    expect(call).toEqual({ to: (await c.chainContext()).jobRegistry, data: "0xb3423eec", value: 0n });
+  });
+
+  it("withdrawCall(owner) is JobRegistry.withdraw(address) paying that owner", async () => {
+    const { client: c } = client(baseRoutes());
+    const owner = "0x1111111111111111111111111111111111111111";
+    const call = await c.withdrawCall(owner);
+    expect(toFunctionSelector("withdraw(address)")).toBe("0x51cff8d9");
+    expect(call).toEqual({
+      to: (await c.chainContext()).jobRegistry,
+      data: `0x51cff8d9${"0".repeat(24)}${owner.slice(2)}`,
+      value: 0n,
     });
-    expect(recovered).toBe(SIGNER_ADDRESS);
   });
 
-  it("withdraw() surfaces the node's insufficient_balance refusal", async () => {
-    const money = ledger(1_000);
-    const { client: c } = client([...money.routes, ...baseRoutes()]);
-    const refusal = await c.withdraw("1").catch((e: unknown) => e);
-    expect(refusal).toBeInstanceOf(StateConflictError);
-    expect((refusal as VorqError).type).toBe("invalid_request_error");
-    expect((refusal as VorqError).code).toBe("insufficient_balance");
-  });
-
-  it("two withdraw() calls in one second sign strictly increasing issued_at", async () => {
-    const money = ledger();
-    const { client: c } = client([...money.routes, ...baseRoutes()]);
-    vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_250);
+  it("the withdrawal calls need no signer: a wallet sends them", async () => {
+    vi.stubEnv("VORQ_WALLET_KEY", "");
     try {
-      await c.withdraw("1");
-      await c.withdraw("1");
+      const { impl, calls } = scriptedFetch(baseRoutes());
+      const c = new Client({ baseUrl: "http://node", fetch: impl });
+      await c.requestWithdrawCall();
+      await c.withdrawCall(SIGNER_ADDRESS);
+      expect(calls.map((call) => new URL(call.url).pathname)).toEqual(["/evm/chain"]);
     } finally {
-      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
     }
-    const [first, second] = money.withdrawals.map((w) => (w as { issued_at: number }).issued_at);
-    expect(first).toBe(1_800_000_000);
-    expect(second).toBe(first! + 1);
   });
 
-  it.each([["0"], ["abc"]])("withdraw(%o) is refused before anything is signed", async (amount) => {
-    const money = ledger(1_000);
-    const { client: c } = client([...money.routes, ...baseRoutes()]);
-    await expect(c.withdraw(amount)).rejects.toBeInstanceOf(ValidationError);
-    expect(money.withdrawals).toHaveLength(0);
+  it("withdrawCall refuses a non-address", async () => {
+    const { client: c } = client(baseRoutes());
+    await expect(c.withdrawCall("0x1234" as Address)).rejects.toBeInstanceOf(ValidationError);
   });
+
+  it("balance() reads exit_at as a Date, null when no withdrawal is pending", async () => {
+    const { client: c } = client([
+      [/\/v1\/balance$/, () => json({ ...balanceBody(5), exit_at: 1795608000 })],
+      ...baseRoutes(),
+    ]);
+    expect((await c.balance()).exitAt).toEqual(new Date("2026-11-25T12:00:00.000Z"));
+    const { client: none } = client([[/\/v1\/balance$/, () => json(balanceBody(5))], ...baseRoutes()]);
+    expect((await none.balance()).exitAt).toBeNull();
+  });
+
+  it.each([["2026-11-25T12:00:00Z"], [1795608000.5], [-1], [true]])(
+    "balance() refuses an exit_at of %o",
+    async (exitAt) => {
+      const { client: c } = client([
+        [/\/v1\/balance$/, () => json({ ...balanceBody(5), exit_at: exitAt })],
+        ...baseRoutes(),
+      ]);
+      await expect(c.balance()).rejects.toThrow(/exit_at is not unix seconds or null/);
+    },
+  );
 
   it("the balance routes need a signer", async () => {
     vi.stubEnv("VORQ_WALLET_KEY", "");
@@ -771,7 +776,6 @@ describe("the prepaid balance", () => {
       const c = new Client({ baseUrl: "http://node", fetch: impl });
       await expect(c.balance()).rejects.toThrow(/pass a signer/);
       await expect(c.deposit("1")).rejects.toThrow(/pass a signer/);
-      await expect(c.withdraw("1")).rejects.toThrow(/pass a signer/);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -1169,36 +1173,22 @@ describe("the two-request exchange", () => {
     );
   });
 
-  it("never retries a submission, but a 401 still re-mints once", async () => {
+  it("never retries a submission, and signs nothing for its ungated door", async () => {
     // retry: false on both phases — a POST that may have had an effect is never
-    // repeated. A 401 is different: nothing was created, so the session rotates
-    // and the call goes again.
-    let mints = 0;
+    // repeated. The submit door is not gated, so it carries no sign-in and a 401
+    // there is not a sign-in to refresh.
     const { client: c, calls } = client([
-      [/\/auth\/nonce/, () => json({ nonce: "n", chain_id: 84532 })],
-      [
-        /\/auth\/session/,
-        () => {
-          mints++;
-          return json({ token: `t${mints}`, expires_at: 4102444800 });
-        },
-      ],
       [/\/evm\/chain/, () => json(CHAIN)],
       [/\/v1\/models/, () => json(MODELS)],
       [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, box_key: RECIPIENT_PUBLIC })],
       marketRoute(),
-      jobsRoute([
-        () => json({ error: { message: "expired" } }, 401),
-        (b) => json(quoteFor(b), 402),
-        (b) => json({ job_id: b.job_id }),
-      ]),
+      jobsRoute([() => json({ error: { message: "expired", code: "invalid_sign_in" } }, 401)]),
     ]);
-    await c.submit({ model: "m", input: "hi", provider: 1 });
-    expect(mints).toBe(2);
-    // The challenge was sent twice (401 then 402); the payment exactly once.
-    expect(
-      posts(calls).filter((p) => (p.body as { container?: unknown }).container !== undefined),
-    ).toHaveLength(1);
+    await expect(c.submit({ model: "m", input: "hi", provider: 1 })).rejects.toBeInstanceOf(
+      AuthenticationError,
+    );
+    expect(posts(calls)).toHaveLength(1);
+    expect(calls.some((call) => new Headers(call.init.headers).has("sign-in-with-x"))).toBe(false);
   });
 });
 

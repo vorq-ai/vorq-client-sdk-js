@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { AuthenticationError, ValidationError, VorqError } from "../src/errors.js";
-import { Client, mintSessionToken } from "../src/client.js";
+import { verifyMessage } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { createSiweMessage } from "viem/siwe";
+import { Client } from "../src/client.js";
+import { generateResultKey, SealedBoxCipher } from "../src/crypto/cipher.js";
+import { AccountSigner } from "../src/signer/account.js";
 import { PrivateKeySigner } from "../src/signer/private-key.js";
+import { signInHeader } from "../src/siwx.js";
 
 const KEY = "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a";
 const ADDRESS = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
@@ -50,20 +56,53 @@ const json = (body: unknown, init: ResponseInit = {}) =>
     headers: { "content-type": "application/json", ...(init.headers ?? {}) },
   });
 
-const HANDSHAKE = {
-  "GET /auth/nonce": (url: URL) => {
-    expect(url.searchParams.get("address")).toBe(ADDRESS);
-    return json({ nonce: "vorq-session-nonce-0001", expires_at: 4102444800, chain_id: 84532 });
-  },
-  "POST /auth/session": (_url: URL, init: RequestInit) => {
-    const body = JSON.parse(String(init.body)) as { address: string; signature: string };
-    expect(body.address).toBe(ADDRESS);
-    expect(body.signature).toMatch(/^0x[0-9a-f]{130}$/);
-    return json({ token: "vorq_sess_first", expires_at: 4102444800 });
-  },
+const SIGN_IN = "sign-in-with-x";
+
+/** A header's fields, decoded. */
+function fieldsOf(header: string): Record<string, string> {
+  return JSON.parse(Buffer.from(header, "base64").toString("utf8")) as Record<string, string>;
+}
+
+/** Whether a header's signature signs the EIP-4361 text its fields describe, for its address. */
+async function signsItsFields(header: string): Promise<boolean> {
+  const f = fieldsOf(header);
+  const message = createSiweMessage({
+    domain: f.domain!,
+    address: f.address as `0x${string}`,
+    statement: f.statement,
+    uri: f.uri!,
+    version: "1",
+    chainId: Number(f.chainId!.split(":")[1]),
+    nonce: f.nonce!,
+    issuedAt: new Date(f.issuedAt!),
+    expirationTime: new Date(f.expirationTime!),
+  });
+  return verifyMessage({
+    address: f.address as `0x${string}`,
+    message,
+    signature: f.signature as `0x${string}`,
+  });
+}
+
+const BALANCE = {
+  owner: ADDRESS,
+  balance: "1",
+  reserved: "0",
+  available: "1",
+  deposit_fee: "0.002",
+  exit_at: null,
 };
 
-function client(routes: Record<string, Route>) {
+const REFUSED = () =>
+  json(
+    { error: { message: "expired", type: "authentication", code: "invalid_sign_in" } },
+    { status: 401 },
+  );
+
+function client(
+  routes: Record<string, Route>,
+  options: ConstructorParameters<typeof Client>[0] = {},
+) {
   const { fetch, hits } = node(routes);
   return {
     hits,
@@ -71,236 +110,278 @@ function client(routes: Record<string, Route>) {
       baseUrl: "http://node.test",
       signer: new PrivateKeySigner(KEY),
       fetch,
+      ...options,
     }),
   };
 }
 
-describe("the session handshake", () => {
-  it("mints a token from nonce → sign → session, and reuses it", async () => {
+describe("the sign-in header", () => {
+  it("signs a gated door with the base URL's host and origin and the chain's id, and reuses it", async () => {
+    const seen: Array<string | null> = [];
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/chain": () => json(CHAIN),
-      "GET /v1/models": () => json({ object: "list", data: [] }),
-    });
-    await c.chainContext();
-    await c.models.list();
-    expect(c.sessionToken).toBe("vorq_sess_first");
-    // The handshake runs once, not once per request.
-    expect(hits.filter((h) => h.startsWith("GET /auth/nonce"))).toHaveLength(1);
-  });
-
-  it("sends the token as a bearer on every authenticated read", async () => {
-    let seen: string | null = null;
-    const { client: c } = client({
-      ...HANDSHAKE,
-      "GET /evm/chain": (_u, init) => {
-        seen = new Headers(init.headers).get("authorization");
-        return json(CHAIN);
+      "GET /v1/balance": (_u, init) => {
+        seen.push(new Headers(init.headers).get(SIGN_IN));
+        return json(BALANCE);
       },
     });
-    await c.chainContext();
-    expect(seen).toBe("Bearer vorq_sess_first");
+    await c.balance();
+    await c.balance();
+    expect(seen[0]).toBeTruthy();
+    expect(seen[1]).toBe(seen[0]);
+    expect(c.signInHeader).toBe(seen[0]);
+    const f = fieldsOf(seen[0]!);
+    expect(Object.keys(f)).toEqual([
+      "domain",
+      "address",
+      "uri",
+      "version",
+      "chainId",
+      "type",
+      "nonce",
+      "issuedAt",
+      "expirationTime",
+      "signature",
+    ]);
+    expect(f).toMatchObject({
+      domain: "node.test",
+      address: ADDRESS,
+      uri: "http://node.test",
+      version: "1",
+      chainId: "eip155:84532",
+      type: "eip191",
+    });
+    expect(Date.parse(f.expirationTime!) - Date.parse(f.issuedAt!)).toBe(300_000);
+    expect(new Date(f.issuedAt!).toISOString()).toBe(f.issuedAt);
+    expect(await signsItsFields(seen[0]!)).toBe(true);
+    // The balance is the signer's: no owner rides on the query.
+    expect(hits.filter((h) => h.startsWith("GET /v1/balance"))).toEqual([
+      "GET /v1/balance",
+      "GET /v1/balance",
+    ]);
   });
 
-  it("re-mints on a 401 and fetches a FRESH nonce, never replaying the burned one", async () => {
-    // The node burns a nonce on lookup, before the signature is checked, so a
-    // retry that reuses it always fails.
-    const nonces = ["nonce-one", "nonce-two"];
+  it("sends no header on a public read, and signs nothing for one", async () => {
+    const signer = new PrivateKeySigner(KEY);
+    const spy = vi.spyOn(signer, "signMessage");
+    const headers: Array<string | null> = [];
+    const { client: c } = client(
+      {
+        "GET /evm/chain": (_u, init) => {
+          headers.push(new Headers(init.headers).get(SIGN_IN));
+          return json(CHAIN);
+        },
+        "GET /evm/asks": (_u, init) => {
+          headers.push(new Headers(init.headers).get(SIGN_IN));
+          return json({ asks: [], as_of_block: 1 });
+        },
+      },
+      { signer },
+    );
+    await c.chainContext();
+    await c.asks();
+    expect(headers).toEqual([null, null]);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("re-signs ahead of expiry: a header with under a minute left is not sent", async () => {
     const seen: string[] = [];
-    const auth: Array<string | null> = [];
-    let first = true;
-    const { client: c } = client({
-      "GET /auth/nonce": () => json({ nonce: nonces.shift()!, expires_at: 4102444800, chain_id: 84532 }),
-      "POST /auth/session": (_u, init) => {
-        seen.push((JSON.parse(String(init.body)) as { nonce: string }).nonce);
-        return json({ token: `vorq_sess_${seen.length}`, expires_at: 4102444800 });
+    const { client: c } = client(
+      {
+        "GET /evm/chain": () => json(CHAIN),
+        "GET /v1/balance": (_u, init) => {
+          seen.push(new Headers(init.headers).get(SIGN_IN)!);
+          return json(BALANCE);
+        },
       },
-      "GET /evm/chain": (_u, init) => {
-        auth.push(new Headers(init.headers).get("authorization"));
-        if (first) {
-          first = false;
-          return json({ error: { message: "expired" } }, { status: 401 });
-        }
-        return json(CHAIN);
-      },
-    });
-    await expect(c.chainContext()).resolves.toBeTruthy();
-    expect(seen).toEqual(["nonce-one", "nonce-two"]);
-    expect(c.sessionToken).toBe("vorq_sess_2");
-    // The composition, not just the layers: a client that re-mints correctly
-    // while the retry goes out under the pre-mint header would satisfy every
-    // other assertion here and still be sending a token the node has retired.
-    expect(auth).toEqual(["Bearer vorq_sess_1", "Bearer vorq_sess_2"]);
+      { signInTtlSeconds: 30 },
+    );
+    await c.balance();
+    await c.balance();
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).not.toBe(seen[0]);
+    expect(fieldsOf(seen[0]!).nonce).not.toBe(fieldsOf(seen[1]!).nonce);
   });
 
-  it("does not mint a second time for a 401 another request already rotated past", async () => {
-    // Two reads go out under the same token; the first 401 rotates it. The
-    // second read's 401 is a *stale* credential, not a refused live one, so the
-    // remedy is to retry with what the client now holds. Re-minting instead
-    // burns a one-shot nonce to arrive at a token no better than the live one.
-    let minted = 0;
-    const auth: Array<string | null> = [];
-    let gate: (() => void) | null = null;
-    const held = new Promise<void>((resolve) => {
-      gate = resolve;
-    });
-    const { client: c } = client({
-      "GET /auth/nonce": () => json({ nonce: `nonce-${minted}`, expires_at: 4102444800, chain_id: 84532 }),
-      "POST /auth/session": () => {
-        minted += 1;
-        return json({ token: `vorq_sess_${minted}`, expires_at: 4102444800 });
+  it("shares one signature between concurrent gated requests", async () => {
+    const signer = new PrivateKeySigner(KEY);
+    const spy = vi.spyOn(signer, "signMessage");
+    const seen = new Set<string>();
+    const { client: c } = client(
+      {
+        "GET /evm/chain": () => json(CHAIN),
+        "GET /v1/balance": (_u, init) => {
+          seen.add(new Headers(init.headers).get(SIGN_IN)!);
+          return json(BALANCE);
+        },
       },
-      // Answers 401 to the first token it sees and 200 to anything newer, so
-      // the two reads race exactly the way two in-flight requests do.
-      "GET /evm/asks": async (_u, init) => {
-        const header = new Headers(init.headers).get("authorization");
-        auth.push(header);
-        if (header === "Bearer vorq_sess_1") {
-          // Hold the second read's 401 until the first has finished rotating.
-          if (auth.length > 1) await held;
-          return json({ error: { message: "expired" } }, { status: 401 });
-        }
-        return json({ asks: [], as_of_block: 1 });
-      },
-      "GET /evm/jobs": () => json({ jobs: [] }),
-    });
-
-    const firstRead = c.asks();
-    const secondRead = c.asks();
-    await firstRead;
-    gate!();
-    await secondRead;
-
-    expect(minted).toBe(2); // the initial mint, and exactly one re-mint
-    expect(c.sessionToken).toBe("vorq_sess_2");
-    // Both reads ended up on the rotated token; neither ran a third handshake.
-    expect(auth.filter((h) => h === "Bearer vorq_sess_2")).toHaveLength(2);
+      { signer },
+    );
+    await Promise.all([c.balance(), c.balance(), c.balance()]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(seen.size).toBe(1);
   });
 
-  it("re-mints before expiry rather than after it", async () => {
-    let minted = 0;
+  it("re-signs once on a 401 invalid_sign_in, and the retry carries the new header", async () => {
+    const seen: string[] = [];
     const { client: c } = client({
-      "GET /auth/nonce": () => json({ nonce: `n${minted}`, expires_at: 4102444800, chain_id: 84532 }),
-      "POST /auth/session": () => {
-        minted += 1;
-        // Expires 30 s from now — inside the 60 s refresh skew, so the very next
-        // request must rotate it.
-        return json({ token: `t${minted}`, expires_at: Math.floor(Date.now() / 1000) + 30 });
-      },
       "GET /evm/chain": () => json(CHAIN),
-      "GET /v1/models": () => json({ object: "list", data: [] }),
-    });
-    await c.chainContext();
-    await c.models.list();
-    expect(minted).toBe(2);
-  });
-
-  it("raises the nonce route's own error rather than a session one", async () => {
-    const { client: c } = client({
-      "GET /auth/nonce": () =>
-        json({ error: { message: "address is required", type: "invalid_request_error" } }, { status: 400 }),
-    });
-    await expect(c.ensureSession()).rejects.toBeInstanceOf(ValidationError);
-  });
-
-  it("mints ONE token for concurrent reads rather than burning two nonces", async () => {
-    // The nonce is one-shot and burned on lookup, so a second concurrent mint is
-    // not merely wasteful: it races the first, and one of the two signatures is
-    // checked against a nonce that is already gone.
-    const { client: c, hits } = client({
-      ...HANDSHAKE,
-      "GET /key": () => json({ escrow_public_key: "ab".repeat(32), evidence: {}, issued_at: 1 }),
-    });
-    await Promise.all([c.escrowKey(), c.escrowKey(), c.escrowKey()]);
-    expect(hits.filter((h) => h.startsWith("GET /auth/nonce"))).toHaveLength(1);
-    expect(hits.filter((h) => h.startsWith("POST /auth/session"))).toHaveLength(1);
-    expect(c.sessionToken).toBe("vorq_sess_first");
-  });
-
-  it("clears the mint guard when a mint fails, rather than wedging the client", async () => {
-    // A latched rejected promise would make every later call reject forever, so a
-    // transient 500 on the nonce route would be indistinguishable from a dead
-    // client — and unlike a 401 there is nothing to re-mint against.
-    let failNonce = true;
-    const { client: c } = client({
-      "GET /auth/nonce": () => {
-        if (failNonce) {
-          failNonce = false;
-          return json({ error: { message: "nonce store unavailable" } }, { status: 500 });
-        }
-        return json({ nonce: "vorq-session-nonce-0002", expires_at: 4102444800, chain_id: 84532 });
+      "GET /v1/balance": (_u, init) => {
+        seen.push(new Headers(init.headers).get(SIGN_IN)!);
+        return seen.length === 1 ? REFUSED() : json(BALANCE);
       },
-      "POST /auth/session": () => json({ token: "vorq_sess_retried", expires_at: 4102444800 }),
     });
-    await expect(c.ensureSession()).rejects.toBeInstanceOf(VorqError);
-    await expect(c.ensureSession()).resolves.toBeUndefined();
-    expect(c.sessionToken).toBe("vorq_sess_retried");
+    await expect(c.balance()).resolves.toMatchObject({ available: "1" });
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).not.toBe(seen[0]);
+    expect(c.signInHeader).toBe(seen[1]);
   });
-});
 
-describe("a 200 that is not an answer", () => {
-  it("names the missing token rather than reporting a rejected signature", async () => {
-    // A stored `undefined` passes `this.token !== null`, so the transport
-    // retries with no Authorization header at all, takes a second 401, and
-    // tells the caller their signature was refused — when what happened is that
-    // the coordinator returned a malformed session.
+  it("lets a second 401 stand rather than re-signing forever", async () => {
+    let hits = 0;
     const { client: c } = client({
-      ...HANDSHAKE,
-      "POST /auth/session": () => json({}),
+      "GET /evm/chain": () => json(CHAIN),
+      "GET /v1/balance": () => {
+        hits += 1;
+        return REFUSED();
+      },
     });
-    const error = await c.ensureSession().then(() => null, (e: unknown) => e);
-    expect(error).toBeInstanceOf(VorqError);
-    expect(error).not.toBeInstanceOf(AuthenticationError);
-    expect((error as VorqError).message).toContain("token");
-    expect((error as VorqError).type).toBe("invalid_response");
-    expect(c.sessionToken).toBeNull();
+    await expect(c.balance()).rejects.toBeInstanceOf(AuthenticationError);
+    expect(hits).toBe(2);
   });
 
-  it("refuses an empty or non-string token just as firmly", async () => {
-    for (const token of [null, "", 42, { token: "x" }]) {
-      const { client: c } = client({ ...HANDSHAKE, "POST /auth/session": () => json({ token }) });
-      await expect(c.ensureSession()).rejects.toThrowError(/no usable `token`/);
+  it("does not re-sign on a 401 that is not about the sign-in", async () => {
+    let hits = 0;
+    const { client: c } = client({
+      "GET /evm/chain": () => json(CHAIN),
+      "GET /v1/balance": () => {
+        hits += 1;
+        return json({ error: { message: "other", code: "something_else" } }, { status: 401 });
+      },
+    });
+    await expect(c.balance()).rejects.toBeInstanceOf(AuthenticationError);
+    expect(hits).toBe(1);
+  });
+
+  it("does not re-sign for a 401 another request already re-signed past", async () => {
+    const signer = new PrivateKeySigner(KEY);
+    const spy = vi.spyOn(signer, "signMessage");
+    let first: string | null = null;
+    let release: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let refused = 0;
+    const { client: c } = client(
+      {
+        "GET /evm/chain": () => json(CHAIN),
+        // Refuses the first header it sees and accepts any newer one; the
+        // second refusal is held until the first request has re-signed.
+        "GET /v1/balance": async (_u, init) => {
+          const header = new Headers(init.headers).get(SIGN_IN)!;
+          first ??= header;
+          if (header === first) {
+            refused += 1;
+            if (refused > 1) await held;
+            return REFUSED();
+          }
+          return json(BALANCE);
+        },
+      },
+      { signer },
+    );
+    const a = c.balance();
+    const b = c.balance();
+    await a;
+    release!();
+    await b;
+    expect(spy).toHaveBeenCalledTimes(2); // the first header, and exactly one re-sign
+  });
+
+  it("clears the signing guard when a signature fails, rather than wedging the client", async () => {
+    const signer = new PrivateKeySigner(KEY);
+    vi.spyOn(signer, "signMessage").mockRejectedValueOnce(new Error("declined"));
+    const { client: c } = client(
+      { "GET /evm/chain": () => json(CHAIN), "GET /v1/balance": () => json(BALANCE) },
+      { signer },
+    );
+    await expect(c.balance()).rejects.toThrowError("declined");
+    await expect(c.balance()).resolves.toMatchObject({ available: "1" });
+  });
+
+  it("uses a pre-signed header as it is with no signer, and lets its 401 stand", async () => {
+    const header = await signInHeader(new PrivateKeySigner(KEY), {
+      domain: "node.test",
+      uri: "http://node.test",
+      chainId: 84532,
+      ttlSeconds: 600,
+    });
+    const seen: Array<string | null> = [];
+    let refuse = false;
+    const { fetch, hits } = node({
+      "GET /v1/balance": (_u, init) => {
+        seen.push(new Headers(init.headers).get(SIGN_IN));
+        return refuse ? REFUSED() : json(BALANCE);
+      },
+    });
+    const c = new Client({ baseUrl: "http://node.test", signInHeader: header, fetch });
+    expect(c.signer).toBeNull();
+    expect(c.signInHeader).toBe(header);
+    await c.balance();
+    expect(seen).toEqual([header]);
+    refuse = true;
+    await expect(c.balance()).rejects.toBeInstanceOf(AuthenticationError);
+    // Nothing else was read: no chain context, no second attempt.
+    expect(hits).toEqual(["GET /v1/balance", "GET /v1/balance"]);
+  });
+
+  it("refuses a gated door with neither a signer nor a header, before the request", async () => {
+    const { fetch, hits } = node({});
+    const c = new Client({ baseUrl: "http://node.test", fetch });
+    expect(c.signer).toBeNull();
+    await expect(c.balance()).rejects.toBeInstanceOf(ValidationError);
+    expect(hits).toEqual([]);
+  });
+
+  it("refuses a signInTtlSeconds outside 1 to 3600, and a pre-signed value that is not a header", () => {
+    for (const ttl of [0, 3601, 1.5, -1]) {
+      expect(() => client({}, { signInTtlSeconds: ttl })).toThrowError(ValidationError);
     }
-  });
-
-  it("names the missing nonce before it signs anything", async () => {
-    const { client: c, hits } = client({
-      ...HANDSHAKE,
-      "GET /auth/nonce": () => json({ expires_at: 4102444800 }),
-    });
-    await expect(c.ensureSession()).rejects.toThrowError(/GET \/auth\/nonce/);
-    // And it stopped there: nothing was signed and no session was attempted.
-    expect(hits.some((h) => h.startsWith("POST /auth/session"))).toBe(false);
-  });
-
-  it("keeps sessionToken `string | null`, never `undefined`", async () => {
-    const { client: c } = client({ ...HANDSHAKE, "POST /auth/session": () => json({}) });
-    await c.ensureSession().catch(() => {});
-    expect(c.sessionToken).toBeNull();
-    expect(c.sessionToken).not.toBeUndefined();
+    expect(() => client({}, { signInTtlSeconds: 3600 })).not.toThrow();
+    expect(() => client({}, { signInHeader: "not-a-header" })).toThrowError(ValidationError);
   });
 });
 
-describe("Client.fromSessionToken", () => {
-  it("uses a pre-minted token and never mints one", async () => {
-    const { fetch, hits } = node({ "GET /evm/chain": () => json(CHAIN) });
-    const c = Client.fromSessionToken("vorq_sess_given", { baseUrl: "http://node.test", fetch });
-    await c.chainContext();
-    expect(hits.some((h) => h.includes("/auth/"))).toBe(false);
+describe("the result key", () => {
+  it("takes an explicit resultKey and opens with it", async () => {
+    const key = generateResultKey();
+    expect(key).toMatch(/^[0-9a-f]{64}$/);
+    const c = new Client({ baseUrl: "http://node.test", signer: new AccountSigner(privateKeyToAccount(KEY)), resultKey: key });
+    const cipher = await c.resultCipher();
+    expect(cipher!.publicKey).toBe(new SealedBoxCipher(key).publicKey);
   });
 
-  it("without a signer, a 401 is raised rather than re-minted", async () => {
-    const { fetch } = node({
-      "GET /evm/chain": () => json({ error: { message: "expired" } }, { status: 401 }),
-    });
-    const c = Client.fromSessionToken("vorq_sess_given", { baseUrl: "http://node.test", fetch });
-    await expect(c.chainContext()).rejects.toBeInstanceOf(AuthenticationError);
+  it("refuses to derive one for an AccountSigner, before any prompt", async () => {
+    const account = privateKeyToAccount(KEY);
+    const spy = vi.spyOn(account, "signMessage");
+    const c = new Client({ baseUrl: "http://node.test", signer: new AccountSigner(account) });
+    const error = await c.resultCipher().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).code).toBe("result_key_required");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("refuses cipher and resultKey together", () => {
+    expect(
+      () =>
+        new Client({ baseUrl: "http://node.test", cipher: SealedBoxCipher.generate(), resultKey: generateResultKey() }),
+    ).toThrowError(ValidationError);
   });
 });
 
 describe("chainContext", () => {
   it("reads GET /evm/chain once and caches it for the client's life", async () => {
-    const { client: c, hits } = client({ ...HANDSHAKE, "GET /evm/chain": () => json(CHAIN) });
+    const { client: c, hits } = client({ "GET /evm/chain": () => json(CHAIN) });
     const first = await c.chainContext();
     const second = await c.chainContext();
     expect(second).toBe(first);
@@ -310,7 +391,6 @@ describe("chainContext", () => {
   it("refuses a body missing a contract instead of signing against a guess", async () => {
     const { job_registry, ...rest } = CHAIN.contracts;
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /evm/chain": () => json({ ...CHAIN, contracts: rest }),
     });
     await expect(c.chainContext()).rejects.toBeInstanceOf(ValidationError);
@@ -320,7 +400,7 @@ describe("chainContext", () => {
     // Caching the value rather than the promise leaves a window in which both
     // callers see an empty cache. Two contexts in flight is the thing the cache
     // exists to prevent: they can disagree about the registry being signed against.
-    const { client: c, hits } = client({ ...HANDSHAKE, "GET /evm/chain": () => json(CHAIN) });
+    const { client: c, hits } = client({ "GET /evm/chain": () => json(CHAIN) });
     const [first, second] = await Promise.all([c.chainContext(), c.chainContext()]);
     expect(second).toBe(first);
     expect(hits.filter((h) => h.startsWith("GET /evm/chain"))).toHaveLength(1);
@@ -331,7 +411,6 @@ describe("chainContext", () => {
     // would otherwise take the client down for its whole life.
     let failing = true;
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/chain": () => {
         if (failing) {
           failing = false;
@@ -349,7 +428,6 @@ describe("chainContext", () => {
 describe("the reads", () => {
   it("reads ask rates as the USD strings the node sent", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/asks": () =>
         json({
           asks: [{ provider_id: 7, model_id: 3, sla: 3600, rate_in: "340282366920938463463374607431768.211455", rate_out: "0" }],
@@ -371,7 +449,6 @@ describe("the reads", () => {
     // block number is refused. A rate as a JSON number is not a USD string at
     // all; the display listing's policy is "0".
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /evm/asks": () =>
         new Response(
           '{"asks":[{"provider_id":1,"model_id":1,"sla":1,"rate_in":1e30,' +
@@ -388,7 +465,6 @@ describe("the reads", () => {
 
   it("filters the job book by chain-state name, model id, provider id and owner", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs": () => json({ jobs: [], as_of_block: 900 }),
     });
     await c.jobs({ state: "Open", model: 3, provider: 7, owner: ADDRESS, limit: 50 });
@@ -402,7 +478,6 @@ describe("the reads", () => {
 
   it("reads a job's client-shaped status straight off the node", async () => {
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /v1/jobs/0xdead": () =>
         json({
           id: "0xdead",
@@ -428,7 +503,6 @@ describe("the reads", () => {
     // spellings are the same string — so pinning an escape there would be this
     // SDK answering differently from the other for an id neither can be handed.
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs/a%2Fb": () => json({ job_id: "a/b", gas_fee: "0.03", fee: "0" }),
     });
     await c.evmJob("a/b");
@@ -438,7 +512,6 @@ describe("the reads", () => {
   it("reads the chain-shaped job row through evmJob, passed through untouched", async () => {
     const row = { job_id: "0xdead", state: 1, provider_id: 7, model_id: 3, gas_fee: "0.03", fee: "0", as_of_block: 900 };
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs/0xdead": () => json(row),
     });
     // The chain shape is the node's, not the client's: no camel-casing and no
@@ -449,7 +522,6 @@ describe("the reads", () => {
 
   it("reads a provider record and an allowlist", async () => {
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /evm/providers/7": () =>
         json({ provider_id: 7, operator: ADDRESS, name: "Acme", box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
       "GET /evm/providers/8": () =>
@@ -468,7 +540,6 @@ describe("the reads", () => {
   it("reads the escrow key announcement, which serves its key bare", async () => {
     const bare = "ab".repeat(32);
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /key": () => json({ escrow_public_key: bare, evidence: { kind: "mock" }, issued_at: 1786000000 }),
     });
     const announcement = await c.escrowKey();
@@ -479,7 +550,6 @@ describe("the reads", () => {
 
   it("retrieves a model whose name spans path segments", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       // The fake node keys on the raw pathname, so the key carries the `%3A`
       // that `encodeURIComponent` produces for `:`. The real node decodes the
       // wildcard remainder (`catalog.ts:70`), so both spellings land on the
@@ -496,13 +566,12 @@ describe("the reads", () => {
     // what the job cost.
     const row = { job_id: "0xdead", state: 1, gas_fee: "0.03", fee: "0" };
     const book = (jobs: unknown[]) =>
-      client({ ...HANDSHAKE, "GET /evm/jobs": () => json({ jobs, as_of_block: 900 }) }).client.jobs();
+      client({ "GET /evm/jobs": () => json({ jobs, as_of_block: 900 }) }).client.jobs();
     const one = (body: unknown) =>
-      client({ ...HANDSHAKE, "GET /evm/jobs/0xdead": () => json(body) }).client.evmJob("0xdead");
+      client({ "GET /evm/jobs/0xdead": () => json(body) }).client.evmJob("0xdead");
     const status = (vorq: unknown) =>
       client({
-        ...HANDSHAKE,
-        "GET /v1/jobs/0xdead": () => json({ id: "0xdead", status: "queued", vorq }),
+          "GET /v1/jobs/0xdead": () => json({ id: "0xdead", status: "queued", vorq }),
       }).client.job("0xdead").status();
     await expect(book([row])).resolves.toBeDefined();
     await expect(one(row)).resolves.toEqual(row);
@@ -521,13 +590,12 @@ describe("the reads", () => {
     // what the job cost.
     const row = { job_id: "0xdead", state: 4, gas_fee: "0.03", fee: "0.00125" };
     const book = (jobs: unknown[]) =>
-      client({ ...HANDSHAKE, "GET /evm/jobs": () => json({ jobs, as_of_block: 900 }) }).client.jobs();
+      client({ "GET /evm/jobs": () => json({ jobs, as_of_block: 900 }) }).client.jobs();
     const one = (body: unknown) =>
-      client({ ...HANDSHAKE, "GET /evm/jobs/0xdead": () => json(body) }).client.evmJob("0xdead");
+      client({ "GET /evm/jobs/0xdead": () => json(body) }).client.evmJob("0xdead");
     const status = (vorq: unknown) =>
       client({
-        ...HANDSHAKE,
-        "GET /v1/jobs/0xdead": () => json({ id: "0xdead", status: "queued", vorq }),
+          "GET /v1/jobs/0xdead": () => json({ id: "0xdead", status: "queued", vorq }),
       }).client.job("0xdead").status();
     await expect(book([row])).resolves.toBeDefined();
     await expect(one(row)).resolves.toEqual(row);
@@ -541,7 +609,6 @@ describe("the reads", () => {
 
   it("sends the job order the caller asked for, and nothing when it did not", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs": () => json({ jobs: [], as_of_block: 900 }),
     });
     await c.jobs({ owner: ADDRESS, order: "newest", limit: 50 });
@@ -552,7 +619,6 @@ describe("the reads", () => {
 
   it("reads a wallet's summary: counts as numbers, the sum as a USD string", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs/summary": () =>
         json({
           jobs: 4,
@@ -581,7 +647,7 @@ describe("the reads", () => {
 
   it("refuses a summary whose figures are unreadable, rather than printing zero", async () => {
     const bad = (body: Record<string, unknown>) =>
-      client({ ...HANDSHAKE, "GET /evm/jobs/summary": () => json(body) }).client.jobsSummary({
+      client({ "GET /evm/jobs/summary": () => json(body) }).client.jobsSummary({
         owner: ADDRESS,
       });
     const base = { jobs: 1, completed: 0, escrowed: "5", by_model: [], as_of_block: 1 };
@@ -597,7 +663,6 @@ describe("the reads", () => {
 
   it("refuses a summary owner that is not a string, with nothing on the wire", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /evm/jobs/summary": () => json({}),
     });
     // The owner is the whole filter: a non-string one is either a wallet the
@@ -624,7 +689,6 @@ describe("models.list", () => {
     // so nothing re-fetches: the lookup just quietly stops finding the model.
     const schema = { type: "object", properties: {} };
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /v1/models": () =>
         json({
           object: "list",
@@ -655,7 +719,6 @@ describe("models.list", () => {
 describe("models.paramsSchema", () => {
   it("returns null for every model today — no schema, never wrong validation", async () => {
     const { client: c, hits } = client({
-      ...HANDSHAKE,
       "GET /v1/models": () =>
         json({ object: "list", data: [{ id: "a/model", object: "model", vorq: { model_id: 3, enabled: true } }] }),
     });
@@ -667,18 +730,8 @@ describe("models.paramsSchema", () => {
 
   it("returns null for a model the catalog does not carry", async () => {
     const { client: c } = client({
-      ...HANDSHAKE,
       "GET /v1/models": () => json({ object: "list", data: [] }),
     });
     expect(await c.models.paramsSchema("nope")).toBeNull();
-  });
-});
-
-describe("mintSessionToken", () => {
-  it("runs the handshake once and hands back the token", async () => {
-    const { fetch } = node(HANDSHAKE);
-    await expect(
-      mintSessionToken({ signer: new PrivateKeySigner(KEY), baseUrl: "http://node.test", fetch }),
-    ).resolves.toBe("vorq_sess_first");
   });
 });

@@ -4,8 +4,9 @@ description: Install @vorq-ai/client-sdk, submit a first job from Node and read 
 ---
 
 > **VORQ runs on Base.** Jobs are paid in USDC on Base. Fund your wallet before step 3: buy or
-> withdraw USDC to the Base network, or bridge it. No ETH is needed: deposits into your prepaid
-> balance are gasless signatures the coordinator relays.
+> withdraw USDC to the Base network, or bridge it. No ETH is needed to pay: deposits into your
+> prepaid balance are gasless signatures the coordinator relays. Withdrawing the balance back is a
+> request your wallet sends, which takes a little ETH for gas; the whole balance arrives 24 h later.
 
 This walks one path end to end: a Node script, a local wallet key, one text job. For a web page,
 pass a [browser wallet](./guides/use-a-browser-wallet.md) as the client's `signer`.
@@ -25,7 +26,7 @@ export VORQ_WALLET_KEY=0x…   # the dedicated wallet's private key
 ```
 
 Use a **dedicated wallet funded with your inference budget**, never a main wallet's key. The
-client signs the session handshake, every order and every deposit with it, and derives the key
+client signs its sign-in header, every order and every deposit with it, and derives the key
 your results are sealed to from one signature, so the wallet is the only thing to back up.
 
 ## 3. Submit a job and read the result
@@ -67,7 +68,8 @@ node quickstart.mjs
 - `submit` seals the input, signs the order and posts the job. Jobs are paid from a prepaid
   balance: on the first job `submit` deposits what it needs (plus a flat deposit fee) with one
   more signature; later jobs draw on what is left. It returns as soon as the job is on the book.
-  `client.balance()` shows the balance and `client.withdraw(amount)` takes it back.
+  `client.balance()` shows the balance and `client.requestWithdrawCall()` builds the transaction
+  that requests it back: the whole balance, paid out 24 h later.
 - `result()` polls until the job ends, fetches the sealed result and opens it. A job that fails
   raises `JobFailed`; a wait that runs out raises `WaitTimeout`, and the job keeps running.
 

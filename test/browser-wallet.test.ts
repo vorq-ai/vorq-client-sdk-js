@@ -1,5 +1,10 @@
-import { recoverTypedDataAddress } from "viem";
-import { describe, expect, it, vi } from "vitest";
+import { verifyMessage } from "viem";
+import { createSiweMessage } from "viem/siwe";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Client } from "../src/client.js";
+import { deriveResultCipher, resetDerivedKeyCache } from "../src/crypto/cipher.js";
+import { ValidationError } from "../src/errors.js";
+import { signInHeader } from "../src/siwx.js";
 import {
   BrowserWalletSigner,
   NoWalletError,
@@ -13,14 +18,11 @@ import {
   ORDER_TYPES,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
-  WITHDRAW_TYPES,
-  sessionDomain,
-  SESSION_TYPES,
 } from "../src/terms.js";
 import { CASES, CTX, message } from "./vectors-loader.js";
 
 const KEY = "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a";
-/** The chain the session domain is bound to in these tests: the vectors' Base Sepolia. */
+/** The chain the sign-in names in these tests: the vectors' Base Sepolia. */
 const CHAIN_ID = 84532;
 const ADDRESS = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
 
@@ -35,14 +37,8 @@ function stubProvider(overrides: Partial<Record<string, unknown>> = {}): Eip1193
         return value;
       }
       if (method === "eth_requestAccounts") return [ADDRESS.toLowerCase()];
-      if (method === "eth_signTypedData_v4") {
-        const typed = JSON.parse(params![1] as string) as {
-          domain: Record<string, unknown>;
-          message: Record<string, unknown>;
-        };
-        expect(typed.domain).toMatchObject({ name: "VORQ Session", version: "1", chainId: CHAIN_ID });
-        return local.signNonce(typed.message.nonce as string, CHAIN_ID);
-      }
+      if (method === "eth_getCode") return "0x";
+      if (method === "eth_signTypedData_v4") return `0x${"ab".repeat(65)}`;
       if (method === "personal_sign") {
         return local.signMessage(new TextDecoder().decode(hexToBytes(params![0] as string)));
       }
@@ -145,18 +141,28 @@ describe("BrowserWalletSigner.from", () => {
 });
 
 describe("signing through EIP-1193", () => {
-  it("produces a session signature that recovers to the wallet", async () => {
+  it("signs a sign-in header with personal_sign, and it recovers to the wallet", async () => {
     const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider: stubProvider() });
-    const nonce = "vorq-session-nonce-0001";
-    const signature = await signer.signNonce(nonce, CHAIN_ID);
-    const recovered = await recoverTypedDataAddress({
-      domain: sessionDomain(CHAIN_ID),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: { address: signer.address, nonce },
-      signature,
+    const header = await signInHeader(signer, {
+      domain: "vorq.co",
+      uri: "https://vorq.co",
+      chainId: CHAIN_ID,
+      ttlSeconds: 3600,
     });
-    expect(recovered.toLowerCase()).toBe(ADDRESS.toLowerCase());
+    const f = JSON.parse(Buffer.from(header, "base64").toString("utf8")) as Record<string, string>;
+    const text = createSiweMessage({
+      domain: f.domain!,
+      address: f.address as `0x${string}`,
+      uri: f.uri!,
+      version: "1",
+      chainId: CHAIN_ID,
+      nonce: f.nonce!,
+      issuedAt: new Date(f.issuedAt!),
+      expirationTime: new Date(f.expirationTime!),
+    });
+    expect(
+      await verifyMessage({ address: ADDRESS, message: text, signature: f.signature as `0x${string}` }),
+    ).toBe(true);
   });
 
   it("sends personal_sign as hex, and agrees with PrivateKeySigner byte for byte", async () => {
@@ -221,59 +227,129 @@ describe("signing through EIP-1193", () => {
           method === "eth_requestAccounts" ? [ADDRESS.toLowerCase()] : answer,
       };
       const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
-      await expect(signer.signNonce("n", CHAIN_ID)).rejects.toThrowError(WALLET_A.info.name);
-      await expect(signer.signNonce("n", CHAIN_ID)).rejects.toThrowError(
+      await expect(signer.signCancel(`0x${"22".repeat(32)}`, 1n, CTX)).rejects.toThrowError(WALLET_A.info.name);
+      await expect(signer.signCancel(`0x${"22".repeat(32)}`, 1n, CTX)).rejects.toThrowError(
         /not a 0x-prefixed signature of whole bytes/,
       );
       await expect(signer.signMessage("VORQ-ENC-V1")).rejects.toThrowError(WALLET_A.info.name);
       // And it is one of this SDK's own errors, not a stray TypeError.
-      await expect(signer.signNonce("n", CHAIN_ID)).rejects.toBeInstanceOf(VorqError);
+      await expect(signer.signCancel(`0x${"22".repeat(32)}`, 1n, CTX)).rejects.toBeInstanceOf(VorqError);
     }
-  });
-
-  it("sends the exact session struct: account, domain, types, primaryType, message", async () => {
-    const sent: unknown[][] = [];
-    const local = new PrivateKeySigner(KEY);
-    const provider: Eip1193Provider = {
-      request: async ({ method, params }) => {
-        if (method === "eth_requestAccounts") return [ADDRESS.toLowerCase()];
-        sent.push(params!);
-        return local.signNonce("n", CHAIN_ID);
-      },
-    };
-    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
-    await signer.signNonce("n", CHAIN_ID);
-
-    // A stub that re-signs supplies its own correct domain, types and message,
-    // so recovery proves nothing about what was *sent*. These five are every
-    // input to the digest a real wallet would build, and each is matched
-    // exactly — a subset match is what leaves the rest of the struct open.
-    const [account, payload] = sent[0]!;
-    expect(account).toBe(signer.address);
-    const typed = JSON.parse(payload as string) as {
-      domain: Record<string, unknown>;
-      types: Record<string, unknown>;
-      primaryType: string;
-      message: Record<string, unknown>;
-    };
-    expect(typed.domain).toEqual({ ...sessionDomain(CHAIN_ID) });
-    expect(typed.primaryType).toBe("VorqSession");
-    expect(typed.types.VorqSession).toEqual(SESSION_TYPES.VorqSession);
-    // viem derives this list for a local account; `eth_signTypedData_v4` does
-    // not. The session domain carries no `verifyingContract`, so nor does this.
-    expect(typed.types.EIP712Domain).toEqual([
-      { name: "name", type: "string" },
-      { name: "version", type: "string" },
-      { name: "chainId", type: "uint256" },
-    ]);
-    expect(typed.message).toEqual({ address: signer.address, nonce: "n" });
   });
 
   it("wraps a 4001 rejection at signing time too", async () => {
     const rejection = Object.assign(new Error("User denied"), { code: 4001 });
     const provider = stubProvider({ eth_signTypedData_v4: rejection });
     const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
-    await expect(signer.signNonce("n", CHAIN_ID)).rejects.toBeInstanceOf(WalletRejectedError);
+    await expect(signer.signCancel(`0x${"11".repeat(32)}`, 1n, CTX)).rejects.toBeInstanceOf(
+      WalletRejectedError,
+    );
+  });
+});
+
+describe("a page's sign-in and a contract wallet's result key", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetDerivedKeyCache();
+  });
+
+  it("signs in to the page's origin, for the full hour", async () => {
+    vi.stubGlobal("window", { location: { origin: "https://vorq.co" } });
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider: stubProvider() });
+    expect(signer.signInOrigin()).toBe("https://vorq.co");
+    let sent: string | null = null;
+    const fetch = (async (url: string | URL, init: RequestInit = {}) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/evm/chain") {
+        return new Response(
+          JSON.stringify({
+            chain_id: CHAIN_ID,
+            contracts: CTX.contracts,
+            decimals: 6,
+            token_domain: { name: "USDC", version: "2" },
+            fee_bps: 100,
+          }),
+        );
+      }
+      sent = new Headers(init.headers).get("sign-in-with-x");
+      return new Response(
+        JSON.stringify({ owner: ADDRESS, balance: "0", reserved: "0", available: "0", deposit_fee: "0", exit_at: null }),
+      );
+    }) as typeof globalThis.fetch;
+    const c = new Client({ baseUrl: "https://api.vorq.co", signer, fetch });
+    await c.balance();
+    const f = JSON.parse(Buffer.from(sent!, "base64").toString("utf8")) as Record<string, string>;
+    expect(f.domain).toBe("vorq.co");
+    expect(f.uri).toBe("https://vorq.co");
+    expect(Date.parse(f.expirationTime!) - Date.parse(f.issuedAt!)).toBe(3_600_000);
+  });
+
+  it("refuses to name a page where there is none", async () => {
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider: stubProvider() });
+    expect(() => signer.signInOrigin()).toThrowError(/page origin/);
+  });
+
+  it("derives a result key for an account with no code", async () => {
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider: stubProvider() });
+    expect(await signer.derivesResultKey()).toBe(true);
+    expect((await deriveResultCipher(signer)).publicKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("refuses to derive one for a contract wallet, before any personal_sign prompt", async () => {
+    const provider = stubProvider({ eth_getCode: "0x6080604052" });
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
+    expect(await signer.derivesResultKey()).toBe(false);
+    await expect(deriveResultCipher(signer)).rejects.toBeInstanceOf(ValidationError);
+    const prompts = vi
+      .mocked(provider.request)
+      .mock.calls.filter(([args]) => args.method === "personal_sign");
+    expect(prompts).toHaveLength(0);
+    expect(provider.request).toHaveBeenCalledWith({
+      method: "eth_getCode",
+      params: [signer.address, "latest"],
+    });
+  });
+
+  it("derives one for an EIP-7702 account: its key still signs plain ECDSA", async () => {
+    const delegation = `0xef0100${"12".repeat(20)}`;
+    const signer = await BrowserWalletSigner.from({
+      ...WALLET_A,
+      provider: stubProvider({ eth_getCode: delegation }),
+    });
+    expect(await signer.derivesResultKey()).toBe(true);
+    expect((await deriveResultCipher(signer)).publicKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("treats code that only starts like a 7702 delegation as a contract", async () => {
+    for (const code of [`0xef0100${"12".repeat(21)}`, `0xef0100${"12".repeat(19)}`, `0xef0101${"12".repeat(20)}`]) {
+      const signer = await BrowserWalletSigner.from({
+        ...WALLET_A,
+        provider: stubProvider({ eth_getCode: code }),
+      });
+      expect(await signer.derivesResultKey()).toBe(false);
+    }
+  });
+
+  it("refuses an undeployed smart wallet by its signature: no code, but an ERC-6492 wrapper", async () => {
+    // No code yet, so the code read lets it through; what it signs is not 65
+    // bytes and recovers to nobody, so no key is derived from it.
+    const wrapped = `0x${"00".repeat(96)}6492649264926492649264926492649264926492649264926492649264926492`;
+    const signer = await BrowserWalletSigner.from({
+      ...WALLET_A,
+      provider: stubProvider({ personal_sign: wrapped }),
+    });
+    expect(await signer.derivesResultKey()).toBe(true);
+    const error = await deriveResultCipher(signer).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).code).toBe("result_key_required");
+  });
+
+  it("refuses an eth_getCode answer that is not hex", async () => {
+    const signer = await BrowserWalletSigner.from({
+      ...WALLET_A,
+      provider: stubProvider({ eth_getCode: null }),
+    });
+    await expect(signer.derivesResultKey()).rejects.toThrowError(/eth_getCode/);
   });
 });
 
@@ -352,9 +428,10 @@ describe("the chain-bound prompts", () => {
     expect(typed.types.EIP712Domain).toEqual(
       CASES["order-designated"]!.typed_data.types.EIP712Domain,
     );
-    // Every member the vector carries, and no tenth of any spelling.
+    // Every member the vector carries, and no eleventh of any spelling.
     expect(Object.keys(typed.message)).toEqual(ORDER_TYPES.Order.map((m) => m.name));
     expect(typed.message.c).toBe(CASES["order-designated"]!.typed_data.message.c);
+    expect(typed.message.owner).toBe(signer.address);
   });
 
   it("sends the Cancel struct under the JobRegistry's domain", async () => {
@@ -400,19 +477,6 @@ describe("the chain-bound prompts", () => {
       validBefore: String(m.validBefore),
       nonce: m.nonce,
     });
-  });
-
-  it("sends the Withdraw struct under the JobRegistry's domain", async () => {
-    const { provider, sent } = recordingProvider();
-    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
-    await signer.signWithdraw(1_250_000n, 1_800_000_000n, CTX);
-
-    const typed = typedSent(sent());
-    expect(typed.domain).toEqual(CASES.cancel!.typed_data.domain);
-    expect(typed.primaryType).toBe("Withdraw");
-    expect(typed.types.Withdraw).toEqual(WITHDRAW_TYPES.Withdraw);
-    // `uint128` and `uint64`: both go out as decimal strings.
-    expect(typed.message).toEqual({ amount: "1250000", issuedAt: "1800000000" });
   });
 
   it("wraps a 4001 rejection on an order prompt too", async () => {

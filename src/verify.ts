@@ -22,9 +22,9 @@
  * that cannot be evaluated counts as a failed check**.
  *
  * This module opens its own socket and imports nothing from `client.ts`. The
- * two endpoints it reads are public chain-state reads that take no session
- * token, so routing them through the client transport would buy session
- * minting it does not need at the price of an import cycle.
+ * two endpoints it reads are public chain-state reads that take no sign-in,
+ * so routing them through the client transport would buy nothing at the price
+ * of an import cycle.
  */
 
 import { sha256 } from "@noble/hashes/sha2.js";

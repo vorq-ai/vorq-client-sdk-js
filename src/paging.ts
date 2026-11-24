@@ -102,8 +102,7 @@ export interface PageResult<T> {
  *
  * The response shapes on these routes are frozen and asserted exactly by the
  * coordinator's own suite, so a missing or non-array key is a protocol
- * violation rather than a variation to absorb. It is refused the way a
- * malformed session response is refused in `client.ts` — a named
+ * violation rather than a variation to absorb. It is refused as a named
  * `invalid_response` that says which route and what arrived — rather than as
  * the bare `TypeError` a `.map()` over a non-array would have produced.
  */

@@ -1,14 +1,14 @@
 /**
- * The client: session management, the chain context, every read, and the
+ * The client: the sign-in header, the chain context, every read, and the
  * submission path.
  *
  * The client speaks to a coordinator node and to nothing else. Batches and
  * result bytes belong to spec `06`.
  */
 
-import type { Hex } from "viem";
+import { encodeFunctionData, isAddress, type Address, type Hex } from "viem";
 
-import { ChainContext, OrderTerms, UINT128_MAX, capFor, parseCeiling, parseRate } from "./terms.js";
+import { ChainContext, OrderTerms, capFor, parseCeiling, parseRate } from "./terms.js";
 import { toHex } from "./crypto/bytes.js";
 // A value import, and the reason `batches.ts` may only import from here with
 // `import type`: two runtime imports would be a real module cycle.
@@ -50,13 +50,21 @@ import {
 import { ENVELOPE_VERSION, INLINE_MAX_BYTES } from "./crypto/domains.js";
 import type { Cipher, Signer } from "./signer/types.js";
 import { envWalletSigner } from "./signer/private-key.js";
-import { deriveResultCipher } from "./crypto/cipher.js";
+import { SealedBoxCipher, deriveResultCipher } from "./crypto/cipher.js";
+import { SIGN_IN_MAX_TTL_SECONDS, signInExpiry, signInHeader } from "./siwx.js";
 import { canonicalBytes, declareUnits, toBase64 } from "./units.js";
 
 export const DEFAULT_BASE_URL = "https://api.vorq.co";
 
-/** Re-mint this many seconds before the token expires. */
+/** Re-sign this many seconds before the sign-in header expires. */
 const REFRESH_SKEW_SECONDS = 60;
+
+/**
+ * A sign-in's lifetime when the caller names none: 5 minutes for a key, which
+ * signs silently; the full hour for a signer in a page, where every header is a
+ * wallet prompt.
+ */
+const KEY_SIGN_IN_TTL_SECONDS = 300;
 
 /**
  * The environment, if there is one.
@@ -185,13 +193,27 @@ export interface ClientOptions {
   baseUrl?: string;
   signer?: Signer;
   /**
-   * A pre-minted `vorq_sess_…` token, used as-is and never proactively
-   * rotated; with a signer beside it a `401` still re-mints once. Exactly
-   * `Client.fromSessionToken`, as an option.
+   * A pre-signed `SIGN-IN-WITH-X` value (`signInHeader()`, or a client's
+   * `signInHeader` getter), for a process that holds no key or a page restoring
+   * its sign-in. Used until it expires; with a signer beside it, re-signed
+   * ahead of expiry and once on a `401 invalid_sign_in`.
    */
-  sessionToken?: string;
+  signInHeader?: string;
+  /**
+   * How long each header this client signs stays valid, in whole seconds, 1 to
+   * 3600. Default 300, or 3600 for a signer in a page (`BrowserWalletSigner`),
+   * where each header is a wallet prompt.
+   */
+  signInTtlSeconds?: number;
   /** Opens results, and its public key is sealed into every submission. */
   cipher?: Cipher;
+  /**
+   * The result key, as `generateResultKey()` made it: 64 hex characters of
+   * X25519 private key. Results are sealed to it and open only with it, so the
+   * caller keeps it. Required for a signer that does not derive one — a
+   * contract wallet, any `AccountSigner` — and exclusive with `cipher`.
+   */
+  resultKey?: string;
   fetch?: typeof globalThis.fetch;
   maxRetries?: number;
   timeoutMs?: number;
@@ -230,7 +252,7 @@ export interface ClientOptions {
  *
  * `balance` is what the JobRegistry holds for the owner, `reserved` what the
  * owner's open orders will lock when claimed, and `available` the difference —
- * what a new submission or a withdrawal can use. `depositFee` is taken from each
+ * what a new submission can use. `depositFee` is taken from each
  * deposit.
  */
 export interface Balance {
@@ -239,10 +261,46 @@ export interface Balance {
   reserved: string;
   available: string;
   depositFee: string;
+  /**
+   * When the requested withdrawal pays out the whole balance, or `null` with
+   * none pending. New orders are refused (`409 owner_exiting`) until it is paid.
+   */
+  exitAt: Date | null;
 }
 
 /** How long a deposit authorization stays valid, in seconds. */
 const DEPOSIT_VALID_SECONDS = 3600;
+
+/**
+ * `JobRegistry.requestWithdraw()`, sent by the owner, starts a 24 h exit of its
+ * whole balance; `withdraw(owner)`, sent by anyone after that, pays it out.
+ */
+const WITHDRAW_ABI = [
+  {
+    type: "function",
+    name: "requestWithdraw",
+    stateMutability: "nonpayable",
+    inputs: [],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "owner", type: "address" }],
+    outputs: [],
+  },
+] as const;
+
+/**
+ * A transaction for the owner's wallet to send — `walletClient.sendTransaction`
+ * or `eth_sendTransaction` take it as is (`value` as a hex quantity for the latter).
+ */
+export interface WithdrawCall {
+  to: Address;
+  data: Hex;
+  value: bigint;
+}
 
 export interface Ask {
   providerId: number;
@@ -635,25 +693,21 @@ export class Client {
   private readonly fetchImpl: typeof globalThis.fetch;
   /** The resolved gateway, or `null` for a client with no blob read path. */
   private readonly gateway: string | null;
-  private token: string | null = null;
-  /** Unix seconds. `Infinity` for a token supplied rather than minted. */
-  private tokenExpiresAt = 0;
+  /** The held `SIGN-IN-WITH-X` value, and when it stops being accepted (unix ms). */
+  private signInValue: string | null = null;
+  private signInExpiresAt = 0;
+  private readonly signInTtlSeconds: number;
   /**
    * The in-flight or settled read, not the value: two callers entering before
    * the first resolves must share one `GET /evm/chain` and one context object.
    */
   private chain: Promise<ChainContext> | null = null;
-  private minting: Promise<void> | null = null;
+  private signing: Promise<string> | null = null;
   /** The last verified escrow key, and when it stops being reused. */
   private escrowKeyCache: string | null = null;
   private escrowKeyExpiresAt = 0;
   /** Wall clock for the escrow key cache, in seconds. */
   private readonly escrowClock: () => number;
-  /**
-   * The last `issuedAt` this client signed a withdrawal with: the contract takes
-   * only a strictly later one per owner, so two in one second differ.
-   */
-  private lastWithdrawIssuedAt = 0n;
 
   constructor(options: ClientOptions = {}) {
     // **Own properties only on the caller's options record** (`own.ts`), and a
@@ -666,35 +720,45 @@ export class Client {
     this.baseUrl = (opt("baseUrl") ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     // Node: a client with no signer signs with `$VORQ_WALLET_KEY` when it is set.
     this.signer = opt("signer") ?? envWalletSigner();
-    this.cipherValue = opt("cipher") ?? null;
+    const resultKey = opt("resultKey");
+    if (resultKey !== undefined && opt("cipher") !== undefined) {
+      throw new ValidationError("pass cipher or resultKey, not both", {
+        type: "invalid_request_error",
+      });
+    }
+    this.cipherValue = resultKey !== undefined ? new SealedBoxCipher(resultKey) : (opt("cipher") ?? null);
     this.verifier = opt("verifier") ?? null;
     this.autoDeposit = opt("autoDeposit") ?? true;
     this.escrowClock = opt("clock") ?? wallNow;
     this.fetchImpl = opt("fetch") ?? globalThis.fetch.bind(globalThis);
     this.gateway = resolveGateway(opt("gateway"));
-    if (opt("sessionToken") !== undefined) {
-      this.token = opt("sessionToken")!;
-      this.tokenExpiresAt = Number.POSITIVE_INFINITY;
+    const ttl =
+      opt("signInTtlSeconds") ??
+      (this.signer?.signInOrigin !== undefined ? SIGN_IN_MAX_TTL_SECONDS : KEY_SIGN_IN_TTL_SECONDS);
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > SIGN_IN_MAX_TTL_SECONDS) {
+      throw new ValidationError(
+        `signInTtlSeconds is 1 to ${SIGN_IN_MAX_TTL_SECONDS} whole seconds, got ${ttl}`,
+        { type: "invalid_request_error" },
+      );
+    }
+    this.signInTtlSeconds = ttl;
+    const presigned = opt("signInHeader");
+    if (presigned !== undefined) {
+      this.signInExpiresAt = signInExpiry(presigned);
+      this.signInValue = presigned;
     }
 
     const hooks: TransportHooks = {
-      ensureSession: () => this.ensureSession(),
-      token: () => this.token,
-      reauthorize: async (staleToken) => {
+      signIn: () => this.signIn(),
+      signInRefused: async (sent) => {
         if (this.signer === null) return false;
-        // The token this request sent is not always the one the client holds: a
-        // concurrent request's 401 may already have rotated the session while
-        // this one was in flight. Re-minting on top of that would burn a second
-        // one-shot nonce to arrive at a token no better than the live one, so
-        // the retry just goes out with what is already here.
-        if (this.token !== null && this.token !== staleToken) return true;
-        // Otherwise the live token is the one that was refused. The node burns a
-        // nonce on lookup, before the signature is checked, so re-minting means
-        // a **fresh** nonce and not a replay of the last one.
-        this.token = null;
-        this.tokenExpiresAt = 0;
-        await this.ensureSession();
-        return this.token !== null;
+        // A concurrent request's 401 may already have re-signed while this one
+        // was in flight; the retry then goes out with the header held now.
+        if (this.signInValue !== null && this.signInValue !== sent) return true;
+        this.signInValue = null;
+        this.signInExpiresAt = 0;
+        await this.signIn();
+        return true;
       },
     };
 
@@ -733,53 +797,61 @@ export class Client {
     return this.cipherValue;
   }
 
-  /**
-   * A client over a pre-minted `vorq_sess_…` token.
-   *
-   * Without a signer the token is used as-is and never rotated: a 401 is raised
-   * rather than papered over, because there is no wallet to mint a new one.
-   */
-  static fromSessionToken(token: string, options: ClientOptions = {}): Client {
-    return new Client({ ...options, sessionToken: token });
-  }
-
-  get sessionToken(): string | null {
-    return this.token;
+  /** The held `SIGN-IN-WITH-X` value, or `null` before the first gated request signs one. */
+  get signInHeader(): string | null {
+    return this.signInValue;
   }
 
   /**
-   * Mint or rotate the session token from the signer's wallet as needed.
+   * The `SIGN-IN-WITH-X` value for a gated door: the held one while it has more
+   * than a minute left, else a fresh one from the signer. Concurrent callers
+   * share one signature. Without a signer, the header passed in is used as it
+   * is until the coordinator refuses it.
    *
-   * No-op for a token-only client and while a live token has time left. Runs on
-   * the raw fetch so it never recurses through the transport, and is guarded by
-   * a single in-flight promise so two concurrent reads mint one token rather
-   * than burning two nonces.
+   * Key signers sign in to the coordinator's own origin; a signer in a page
+   * (`signInOrigin`) to the page's, which the coordinator lists for its app.
    */
-  async ensureSession(): Promise<void> {
-    if (this.signer === null) return;
-    if (this.token !== null && Date.now() / 1000 < this.tokenExpiresAt - REFRESH_SKEW_SECONDS) {
-      return;
+  async signIn(): Promise<string> {
+    if (this.signInValue !== null && Date.now() < this.signInExpiresAt - REFRESH_SKEW_SECONDS * 1000) {
+      return this.signInValue;
     }
-    this.minting ??= this.mint().finally(() => {
-      this.minting = null;
+    if (this.signer === null) {
+      if (this.signInValue !== null) return this.signInValue;
+      throw new ValidationError(
+        "this door needs a wallet sign-in: set $VORQ_WALLET_KEY, pass a signer, or pass signInHeader",
+        { type: "invalid_request_error" },
+      );
+    }
+    this.signing ??= this.signFresh().finally(() => {
+      this.signing = null;
     });
-    return this.minting;
+    return this.signing;
   }
 
-  private async mint(): Promise<void> {
+  private async signFresh(): Promise<string> {
     const signer = this.signer!;
-    const { token, expiresAt } = await handshake(this.fetchImpl, this.baseUrl, signer);
-    this.token = token;
-    this.tokenExpiresAt = expiresAt ?? Date.now() / 1000 + 3600;
+    const ctx = await this.chainContext();
+    const origin = new URL(signer.signInOrigin?.() ?? this.baseUrl);
+    const now = Date.now();
+    const header = await signInHeader(signer, {
+      domain: origin.host,
+      uri: origin.origin,
+      chainId: ctx.chainId,
+      ttlSeconds: this.signInTtlSeconds,
+      now,
+    });
+    this.signInValue = header;
+    this.signInExpiresAt = now + this.signInTtlSeconds * 1000;
+    return header;
   }
 
   /**
    * The deployment every signature belongs to. Read once and never re-read: a
-   * coordinator that changed the contract it relays to mid-session has changed
+   * coordinator that changed the contract it relays to mid-life has changed
    * protocol, not configuration, and a client that quietly followed it would
    * re-sign against a registry the caller never chose.
    *
-   * The **promise** is cached rather than the value, the way `minting` is above.
+   * The **promise** is cached rather than the value, the way `signing` is above.
    * Caching the value leaves a window in which two callers both see `null`,
    * both issue the read, and walk away holding two different contexts — which
    * is the very thing the paragraph above says must not happen. A rejection
@@ -951,7 +1023,7 @@ export class Client {
    *
    * Public rather than internal because a caller reaching a route this SDK has
    * not wrapped yet should not have to build a second HTTP client to do it, and
-   * because these carry the session and the retry policy that a bare `fetch`
+   * because these carry the sign-in and the retry policy that a bare `fetch`
    * would not.
    */
   async json<T = unknown>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
@@ -968,7 +1040,7 @@ export class Client {
    * The read needs no authorization: the CID *is* the authorization. Knowing the
    * name is the whole entitlement to the bytes, and a name nobody handed you is
    * not one you can guess — so this goes out on the raw `fetch`, with neither
-   * the session token nor the coordinator's base URL anywhere near it.
+   * the sign-in nor the coordinator's base URL anywhere near it.
    *
    * The gateway is the only read path. The coordinator serves no blob endpoint,
    * so a gateway failure raises rather than falling back to one, and a client
@@ -1148,13 +1220,9 @@ export class Client {
 
   // -- the prepaid balance -------------------------------------------------------
 
-  /** `GET /v1/balance` — the signer's prepaid balance. */
+  /** `GET /v1/balance` — the signed-in wallet's prepaid balance. */
   async balance(): Promise<Balance> {
-    const owner = this.wallet().address;
-    return balanceFrom(
-      "GET /v1/balance",
-      await this.transport.json<unknown>("GET", "/v1/balance", { params: { owner } }),
-    );
+    return balanceFrom("GET /v1/balance", await this.transport.json<unknown>("GET", "/v1/balance"));
   }
 
   /**
@@ -1177,35 +1245,38 @@ export class Client {
   }
 
   /**
-   * Withdraw `amount` (a USD decimal string) from the prepaid balance to the
-   * wallet. Signed by the owner, relayed by the coordinator; the coordinator
-   * refuses more than `available`. Answers the balance after the withdrawal.
+   * The transaction that requests a withdrawal: `JobRegistry.requestWithdraw()`,
+   * for the owner's own wallet to send (it needs a little ETH for gas). 24 h
+   * later the whole balance is paid to the owner; there is no partial
+   * withdrawal, and new orders are refused meanwhile. Nothing is signed or sent
+   * here.
    */
-  async withdraw(amount: string): Promise<Balance> {
-    const signer = this.wallet();
+  async requestWithdrawCall(): Promise<WithdrawCall> {
     const ctx = await this.chainContext();
-    const atomic = parseUsd(amount, ctx.decimals);
-    if (atomic === 0n || atomic > UINT128_MAX) {
-      throw new ValidationError(`a withdrawal is more than 0 and fits a uint128, got ${amount}`, {
+    return {
+      to: ctx.jobRegistry,
+      data: encodeFunctionData({ abi: WITHDRAW_ABI, functionName: "requestWithdraw" }),
+      value: 0n,
+    };
+  }
+
+  /**
+   * The transaction that pays `owner` its whole balance once its exit time
+   * (`Balance.exitAt`) has passed: `JobRegistry.withdraw(address owner)`. The
+   * coordinator sends it; anyone may, the owner included. Nothing is sent here.
+   */
+  async withdrawCall(owner: Address): Promise<WithdrawCall> {
+    if (!isAddress(owner)) {
+      throw new ValidationError(`owner is not an address, got ${String(owner)}`, {
         type: "invalid_request_error",
       });
     }
-    const now = BigInt(Math.floor(Date.now() / 1000));
-    const issuedAt = now > this.lastWithdrawIssuedAt ? now : this.lastWithdrawIssuedAt + 1n;
-    this.lastWithdrawIssuedAt = issuedAt;
-    const signature = await signer.signWithdraw(atomic, issuedAt, ctx);
-    return balanceFrom(
-      "POST /v1/withdrawals",
-      await this.transport.json<unknown>("POST", "/v1/withdrawals", {
-        json: {
-          owner: signer.address,
-          amount: formatUsd(atomic, ctx.decimals),
-          issued_at: Number(issuedAt),
-          signature,
-        },
-        retry: false,
-      }),
-    );
+    const ctx = await this.chainContext();
+    return {
+      to: ctx.jobRegistry,
+      data: encodeFunctionData({ abi: WITHDRAW_ABI, functionName: "withdraw", args: [owner] }),
+      value: 0n,
+    };
   }
 
   /**
@@ -2219,7 +2290,16 @@ function balanceFrom(what: string, body: unknown): Balance {
     reserved: moneyFigure(what, r, "reserved"),
     available: moneyFigure(what, r, "available"),
     depositFee: moneyFigure(what, r, "deposit_fee"),
+    exitAt: exitFigure(what, own(r, "exit_at")),
   };
+}
+
+/** `exit_at`: unix seconds, or `null` with no withdrawal pending. */
+function exitFigure(what: string, value: unknown): Date | null {
+  if (value === null) return null;
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? new Date((value as number) * 1000)
+    : refuseFigure(what, "exit_at", "is not unix seconds or null");
 }
 
 function insufficient(
@@ -2312,131 +2392,4 @@ function candidatesOf(body: unknown): MarketCandidate[] {
     kept.push({ provider_id: Number(pid), box_key: boxKey, rate_in: rateIn, rate_out: rateOut });
   }
   return kept;
-}
-
-/**
- * `GET /auth/nonce` → sign → `POST /auth/session`, on the raw fetch.
- *
- * Shared by `Client` and `mintSessionToken`, and deliberately outside the
- * transport: the handshake is what the transport's 401 path calls, so routing it
- * back through would recurse.
- */
-async function handshake(
-  fetchImpl: typeof globalThis.fetch,
-  baseUrl: string,
-  signer: Signer,
-): Promise<{ token: string; expiresAt: number | null }> {
-  const raise = async (response: Response): Promise<never> => {
-    let body: unknown = {};
-    try {
-      body = await response.json();
-    } catch {
-      /* the status is still the answer */
-    }
-    throw errorFromWire(response.status, body, {
-      requestId: response.headers.get("x-request-id"),
-    });
-  };
-
-  /**
-   * A `200` is not yet an answer.
-   *
-   * An absent field would otherwise become `undefined` and travel: a session
-   * with no `token` stores `undefined`, `reauthorize`'s `this.token !== null` is
-   * *true* for it, and the transport retries with no `Authorization` header at
-   * all — taking a second 401 and telling the caller their signature was
-   * rejected, when what actually happened is that the coordinator returned a
-   * malformed session. The condition is named where it occurs instead.
-   */
-  const required = (body: unknown, field: string, route: string, status: number): string => {
-    // Own properties only (`own.ts`): a bare dynamic index would let a polluted
-    // `Object.prototype.token` satisfy this check, so a malformed session
-    // response would be accepted and its inherited value stored and sent as this
-    // client's bearer token.
-    const value = body === null || typeof body !== "object" ? undefined
-      : own(body as Record<string, unknown>, field);
-    if (typeof value !== "string" || value === "") {
-      throw new VorqError(
-        `${route} answered ${status} with no usable \`${field}\`: the handshake cannot ` +
-          "continue against a malformed session response",
-        { type: "invalid_response", statusCode: status },
-      );
-    }
-    return value;
-  };
-
-  const nonceResponse = await fetchImpl(
-    `${baseUrl}/auth/nonce?address=${encodeURIComponent(signer.address)}`,
-    { method: "GET" },
-  );
-  if (!nonceResponse.ok) await raise(nonceResponse);
-  const nonceBody: unknown = await nonceResponse.json().catch(() => null);
-  const nonce = required(nonceBody, "nonce", "GET /auth/nonce", nonceResponse.status);
-  // The chain the session domain is bound to: the node's, not a pin, because a
-  // browser wallet only signs a domain on the chain it is switched to.
-  const chainId =
-    nonceBody !== null && typeof nonceBody === "object"
-      ? own(nonceBody as Record<string, unknown>, "chain_id")
-      : undefined;
-  if (typeof chainId !== "number" || !Number.isInteger(chainId) || chainId <= 0) {
-    throw new VorqError(
-      `GET /auth/nonce answered ${nonceResponse.status} with no usable \`chain_id\`: the ` +
-        "session domain is bound to the deployment's chain and the handshake cannot continue without it",
-      { type: "invalid_response", statusCode: nonceResponse.status },
-    );
-  }
-
-  const sessionResponse = await fetchImpl(`${baseUrl}/auth/session`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      address: signer.address,
-      nonce,
-      signature: await signer.signNonce(nonce, chainId),
-    }),
-  });
-  if (!sessionResponse.ok) await raise(sessionResponse);
-  const payload = (await sessionResponse.json().catch(() => null)) as {
-    expires_at?: number;
-  } | null;
-  const token = required(payload, "token", "POST /auth/session", sessionResponse.status);
-  return {
-    token,
-    expiresAt:
-      payload !== null && typeof own(payload as Record<string, unknown>, "expires_at") === "number"
-        ? (own(payload as Record<string, unknown>, "expires_at") as number)
-        : null,
-  };
-}
-
-/**
- * Run the handshake once and return a `vorq_sess_…` token.
- *
- * The standalone helper for pointing another HTTP client at VORQ: mint a token
- * here and pass it as that client's API key.
- *
- * Deliberate divergence: Python builds a signer from `$VORQ_WALLET_KEY` when
- * none is passed; here the signer is explicit — construct
- * `new PrivateKeySigner()` for the environment path.
- */
-export async function mintSessionToken(args: {
-  signer: Signer;
-  baseUrl?: string;
-  fetch?: typeof globalThis.fetch;
-}): Promise<string> {
-  // Own properties only on the caller's args (`own.ts`): a polluted
-  // `Object.prototype.fetch` here would carry the handshake — and the signature
-  // it puts on the wire — for a caller who named no transport.
-  // One guard for all three reads, so there is one thing to keep true — and so
-  // no read can be masked by another test's own property.
-  const stated = <K extends "signer" | "baseUrl" | "fetch">(key: K): unknown =>
-    own(args as unknown as Record<string, unknown>, key);
-  const fetchImpl =
-    (stated("fetch") as typeof globalThis.fetch | undefined) ?? globalThis.fetch.bind(globalThis);
-  const baseUrl = ((stated("baseUrl") as string | undefined) ?? DEFAULT_BASE_URL).replace(
-    /\/+$/,
-    "",
-  );
-  const { token } = await handshake(fetchImpl, baseUrl, stated("signer") as Signer);
-  return token;
 }

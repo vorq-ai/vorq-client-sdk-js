@@ -9,7 +9,10 @@
  * any single guard reddens a named row.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Client } from "../src/client.js";
+import { SealedBoxCipher } from "../src/crypto/cipher.js";
+import { PrivateKeySigner } from "../src/signer/private-key.js";
 
 import { SEALED_RESULT_VERSION } from "../src/crypto/domains.js";
 import { curvePublicKey, seal } from "../src/crypto/sealed-box.js";
@@ -32,10 +35,12 @@ import {
 import type { SealingFetch } from "../src/openai-compat.js";
 import { Verifier } from "../src/verify.js";
 import {
+  KEY,
   MODELS,
   QUOTE,
   RECIPIENT_PUBLIC,
   RESULT_KEY,
+  TEST_SIGN_IN,
   baseRoutes,
   client,
   funded,
@@ -43,6 +48,7 @@ import {
   openEnvelope,
   posts,
   probes,
+  scriptedFetch,
 } from "./helpers/submit-harness.js";
 import type { Call, Route } from "./helpers/submit-harness.js";
 import {
@@ -712,17 +718,20 @@ describe("sealingFetch — forwarding and refusal", () => {
     expect(response.headers.get("content-type")).toBe("application/jsonl");
   });
 
-  it("drops the caller's Authorization and re-authenticates underneath", async () => {
-    // Session auth rides the wallet, minted and rotated by the client, so a
-    // forwarded call re-authenticates rather than replaying whatever token the
-    // `openai` package was constructed with.
-    const { fetch, calls } = surface();
+  it("drops the caller's Authorization and signs in underneath", async () => {
+    // The sign-in rides the wallet, signed and refreshed by the client, so a
+    // forwarded call never replays whatever key the `openai` package was
+    // constructed with.
+    const { fetch, calls } = surface([...baseRoutes(), [/\/v1\/batches\/b_1$/, () => json({ id: "b_1" })]]);
+    await fetch(`${AT}/v1/batches/b_1`, { headers: { authorization: "Bearer sk-caller-secret" } });
     await fetch(`${AT}/v1/models`, { headers: { authorization: "Bearer sk-caller-secret" } });
 
-    const sent = calls.find((c) => c.url.endsWith("/v1/models"));
-    const auth = new Headers(sent?.init.headers).get("authorization");
-    expect(auth).not.toBe("Bearer sk-caller-secret");
-    expect(auth).toContain("t");
+    const gated = new Headers(calls.find((c) => c.url.endsWith("/v1/batches/b_1"))?.init.headers);
+    expect(gated.get("authorization")).toBeNull();
+    expect(gated.get("sign-in-with-x")).toBe(TEST_SIGN_IN);
+    const open = new Headers(calls.find((c) => c.url.endsWith("/v1/models"))?.init.headers);
+    expect(open.get("authorization")).toBeNull();
+    expect(open.get("sign-in-with-x")).toBeNull();
   });
 
   it("refuses a forwarded body that is not JSON rather than throwing SyntaxError", async () => {
@@ -945,14 +954,19 @@ describe("sealingFetch — forwarding and refusal", () => {
   });
 
   it("reuses one client across calls rather than rebuilding it per request", async () => {
-    // The session token, the chain context and the verified escrow key all
-    // survive between calls only because the client does. A fresh client per
-    // request would re-mint the token on every forward.
-    const { fetch, calls } = surface();
-    await fetch(`${AT}/v1/models`);
-    await fetch(`${AT}/v1/models`);
+    // The sign-in, the chain context and the verified escrow key survive
+    // between calls only because the client does. A fresh client per request
+    // would sign in again on every forward.
+    const { impl } = scriptedFetch([...baseRoutes(), [/\/v1\/batches\/b_1$/, () => json({ id: "b_1" })]]);
+    const signer = new PrivateKeySigner(KEY);
+    const signs = vi.spyOn(signer, "signMessage");
+    const fetch = sealingFetch({
+      client: new Client({ baseUrl: "http://node.test", signer, cipher: SealedBoxCipher.generate(), fetch: impl }),
+    });
+    await fetch(`${AT}/v1/batches/b_1`);
+    await fetch(`${AT}/v1/batches/b_1`);
 
-    expect(calls.filter((c) => c.url.includes("/auth/session"))).toHaveLength(1);
+    expect(signs).toHaveBeenCalledTimes(1);
   });
 });
 

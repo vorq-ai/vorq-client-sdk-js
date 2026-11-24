@@ -12,9 +12,6 @@ import {
   CANCEL_TYPES,
   ORDER_TYPES,
   RECEIVE_AUTHORIZATION_TYPES,
-  sessionDomain,
-  SESSION_TYPES,
-  WITHDRAW_TYPES,
   orderDomain,
   paymentDomain,
   type ChainContext,
@@ -93,20 +90,16 @@ export class PrivateKeySigner implements Signer {
     return new PrivateKeySigner(generatePrivateKey());
   }
 
-  async signNonce(nonce: string, chainId: number): Promise<Hex> {
-    return this.account.signTypedData({
-      domain: sessionDomain(chainId),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: { address: this.address, nonce },
-    });
-  }
-
   async signMessage(message: string): Promise<Hex> {
     return this.account.signMessage({ message });
   }
 
-  // The four chain-bound methods. Each takes its `ChainContext` explicitly:
+  /** A key's `personal_sign` is deterministic ECDSA (RFC 6979), so its result key derives. */
+  async derivesResultKey(): Promise<boolean> {
+    return true;
+  }
+
+  // The three chain-bound methods. Each takes its `ChainContext` explicitly:
   // the two VORQ domains differ in exactly one member — `verifyingContract` —
   // so a signer that guessed would produce a signature that recovers to a
   // stranger and is refused by nothing until the chain refuses it.
@@ -116,7 +109,7 @@ export class PrivateKeySigner implements Signer {
       domain: orderDomain(ctx),
       types: ORDER_TYPES,
       primaryType: "Order",
-      message: terms.message(),
+      message: terms.message(this.address),
     });
   }
 
@@ -126,15 +119,6 @@ export class PrivateKeySigner implements Signer {
       types: CANCEL_TYPES,
       primaryType: "Cancel",
       message: { jobId, issuedAt },
-    });
-  }
-
-  async signWithdraw(amount: bigint, issuedAt: bigint, ctx: ChainContext): Promise<Hex> {
-    return this.account.signTypedData({
-      domain: orderDomain(ctx),
-      types: WITHDRAW_TYPES,
-      primaryType: "Withdraw",
-      message: { amount, issuedAt },
     });
   }
 

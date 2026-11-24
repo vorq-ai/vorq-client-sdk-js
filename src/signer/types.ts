@@ -12,7 +12,7 @@ import type { Address, Hex } from "viem";
 import type { ChainContext, OrderTerms } from "../terms.js";
 
 /**
- * Holds the wallet key; signs orders and session nonces.
+ * Holds the wallet key; signs orders, balance moves and the sign-in header.
  *
  * Every chain-bound method takes the `ChainContext` explicitly. There is no
  * default deployment and no ambient one: the two VORQ domains differ only in
@@ -39,22 +39,29 @@ export interface Signer {
     ctx: ChainContext,
   ): Promise<Hex>;
 
-  /** `Withdraw(amount, issuedAt)` on the JobRegistry's domain: take `amount` atomic units out of the balance. */
-  signWithdraw(amount: bigint, issuedAt: bigint, ctx: ChainContext): Promise<Hex>;
-
-  /** Sign a session-handshake nonce under the off-chain domain of `chainId` — the deployment's, from `GET /auth/nonce`. */
-  signNonce(nonce: string, chainId: number): Promise<Hex>;
-
   /**
-   * EIP-191 `personal_sign`.
-   *
-   * Python has no equivalent on its protocol — `derive_result_cipher` reaches
-   * into the account's private key directly, and a wallet has no exposed key.
-   * `deriveResultCipher` (spec `04`) is this method's only caller, and the two
-   * implementations must produce identical bytes for the same input or the
-   * derived result key differs by runtime.
+   * EIP-191 `personal_sign`. Signs the sign-in header's EIP-4361 text
+   * (`signInHeader`) and, for a signer that `derivesResultKey`, the result-key
+   * derivation (`deriveResultCipher`). Every implementation must produce
+   * identical bytes for the same input, or the derived result key differs by
+   * runtime.
    */
   signMessage(message: string): Promise<Hex>;
+
+  /**
+   * Whether `deriveResultCipher` may derive this signer's result key: its
+   * `personal_sign` must be deterministic ECDSA by a key with no code behind
+   * it. A contract wallet answers `false`, and a client over it needs an
+   * explicit `resultKey` (`generateResultKey()`).
+   */
+  derivesResultKey(): Promise<boolean>;
+
+  /**
+   * The origin a sign-in names, for a signer that runs in a page —
+   * `BrowserWalletSigner` answers the page's. Absent, a client signs in to its
+   * coordinator's base URL.
+   */
+  signInOrigin?(): string;
 }
 
 /**

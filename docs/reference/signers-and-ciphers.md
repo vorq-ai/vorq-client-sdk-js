@@ -1,6 +1,6 @@
 ---
 title: Signers and ciphers
-description: The Signer and Cipher interfaces, PrivateKeySigner, BrowserWalletSigner, SealedBoxCipher and deriveResultCipher.
+description: The Signer and Cipher interfaces, PrivateKeySigner, AccountSigner, BrowserWalletSigner, SealedBoxCipher, result keys and deriveResultCipher.
 ---
 
 ## Interfaces
@@ -13,9 +13,9 @@ interface Signer {
   signDepositAuthorization(
     amount: bigint, nonce: Hex, validBefore: bigint, ctx: ChainContext,
   ): Promise<Hex>;
-  signWithdraw(amount: bigint, issuedAt: bigint, ctx: ChainContext): Promise<Hex>;
-  signNonce(nonce: string, chainId: number): Promise<Hex>;
   signMessage(message: string): Promise<Hex>;
+  derivesResultKey(): Promise<boolean>;
+  signInOrigin?(): string;
 }
 
 interface Cipher {
@@ -31,12 +31,18 @@ synchronous.
 
 | Method | Signs |
 | --- | --- |
-| `signNonce` | `VorqSession { address, nonce }` under the domain `"VORQ Session"`, version `"1"`, on `chainId`. The session handshake. |
-| `signOrderV2` | `Order { c, modelId, slaSecs, rateIn, rateOut, unitsIn, unitsOut, designated, expiresAt }` under `"VORQ Jobs"`, version `"2"`, verifying contract `ctx.jobRegistry`. |
+| `signOrderV2` | `Order { owner, c, modelId, slaSecs, rateIn, rateOut, unitsIn, unitsOut, designated, expiresAt }` under `"VORQ Jobs"`, version `"2"`, verifying contract `ctx.jobRegistry`. `owner` is the signer's own address. |
 | `signCancel` | `Cancel { jobId, issuedAt }` under the same domain as orders. |
 | `signDepositAuthorization` | A deposit: EIP-3009 `ReceiveWithAuthorization` under the payment token's own domain (`ctx.tokenDomain`, `ctx.usdc`): `from` the wallet, `to` `ctx.jobRegistry`, `value` the amount in atomic units, `validAfter` 0, `validBefore` and `nonce` as given. The client passes a random 32-byte nonce and a deadline one hour out. |
-| `signWithdraw` | `Withdraw { amount, issuedAt }` (`uint128`, `uint64`) under the same domain as orders. |
-| `signMessage` | An EIP-191 `personal_sign` message. Used by `deriveResultCipher`. |
+| `signMessage` | An EIP-191 `personal_sign` message: the [sign-in header](./client.md#the-sign-in-header)'s EIP-4361 text, and `deriveResultCipher`'s message. |
+
+| Member | Meaning |
+| --- | --- |
+| `derivesResultKey()` | Whether `deriveResultCipher` may ask to derive this signer's result key, before any prompt: `false` for a deployed contract wallet. `deriveResultCipher` still checks the signature itself. |
+| `signInOrigin()` | Optional. The origin a sign-in names, for a signer in a page. Absent, the client signs in to its `baseUrl`. |
+
+Owner signatures (orders, cancels, deposits) may be any length: a contract wallet's
+is checked on chain with ERC-1271.
 
 Implement `Signer` yourself only to keep the key elsewhere (a KMS, an HSM, a remote signer). Use a
 **dedicated wallet funded with your inference budget, never a main wallet's key**.
@@ -55,6 +61,23 @@ PrivateKeySigner.generate();                             // a fresh random walle
 
 `.address` is the wallet address. No key, and no variable set, throws a plain `Error`. In a
 browser there is no environment, so the key must be passed; use `BrowserWalletSigner` there.
+
+## `AccountSigner`
+
+Over any viem account with `address`, `signMessage` and `signTypedData`: a local account, or a
+smart account from `viem/account-abstraction`, whose signatures the coordinator and the chain
+check with ERC-1271 (ERC-6492 for one not yet deployed).
+
+```ts
+import { AccountSigner, Client, generateResultKey } from "@vorq-ai/client-sdk";
+
+const signer = new AccountSigner(smartAccount);   // SigningAccount: Pick<LocalAccount, "address" | "signMessage" | "signTypedData">
+const client = new Client({ signer, resultKey });  // resultKey from generateResultKey(), kept by you
+```
+
+An `AccountSigner` never derives a result key (`derivesResultKey()` is `false`), so its client
+needs `resultKey` or `cipher`. A smart account can sign in before it is deployed, but deposits
+and orders need its code on chain.
 
 ## `BrowserWalletSigner`
 
@@ -77,6 +100,12 @@ signer.info      // { uuid, name, icon, rdns } as announced by the wallet
 - Typed data is signed with `eth_signTypedData_v4`, messages with `personal_sign`.
 - A prompt the user dismisses (EIP-1193 error `4001`) raises `WalletRejectedError`; other wallet
   errors propagate as thrown. An answer that is not a hex signature raises `VorqError`.
+- `signInOrigin()` is the page's `window.location.origin`: the sign-in names the page, so the
+  wallet shows no domain warning. A realm with no page raises `VorqError`.
+- `derivesResultKey()` reads `eth_getCode` through the wallet: no code, or an EIP-7702
+  delegation (`0xef0100` + 20 bytes), answers `true`; any other code (a contract wallet) answers
+  `false`, and its client needs `resultKey`. A smart wallet not yet deployed has no code; it is
+  refused by its signature in `deriveResultCipher`.
 - The signer does not switch networks. See
   [Use a browser wallet](../guides/use-a-browser-wallet.md#switch-to-the-right-chain).
 
@@ -101,15 +130,42 @@ recipient set on the instance and throws until one is set.
 The private key is held in a private field: `JSON.stringify` and Node's `console.log` show only
 the public key. `privateKeyHex` returns it on request.
 
+## Result keys
+
+```ts
+generateResultKey(): string   // 64 hex characters of X25519 private key
+```
+
+Results are sealed to the client's result key. **A wallet derives its result key only if its
+signatures are plain ECDSA recovering to its own address**: a key signer, and an EOA (or an
+EIP-7702 account) in a browser wallet (`deriveResultCipher`). A contract wallet, deployed or not,
+cannot: its signature is checked by ERC-1271 or ERC-6492, not recovered, and need not be the same
+bytes twice. For one, generate a key once, keep it, and
+pass it as `resultKey`: results sealed to it open only with it. A client over a signer whose
+`derivesResultKey()` is `false` and with no `resultKey` or `cipher` raises `ValidationError`
+(`code` `result_key_required`) before anything is signed.
+
+```ts
+signInSignedByKey(header: string): Promise<boolean>
+```
+
+The same rule, read from a `SIGN-IN-WITH-X` header the page already holds, with no prompt and no
+RPC: `true` when the header's signature is 65 bytes and recovers to its `address` over the
+EIP-4361 text rebuilt from its fields (the wallet derives), `false` otherwise (pass
+`generateResultKey()`). A value that is not a well-formed header is `false`.
+
 ## `deriveResultCipher`
 
 ```ts
-deriveResultCipher(signer: Pick<Signer, "address" | "signMessage">): Promise<SealedBoxCipher>
+deriveResultCipher(signer: Pick<Signer, "address" | "signMessage" | "derivesResultKey">): Promise<SealedBoxCipher>
 ```
 
 Asks the wallet to `personal_sign` the fixed message `VORQ-ENC-V1`, and derives the X25519 key
 from the `keccak256` of the signature. The same wallet derives the same key every time. See
-[Sealing and keys](../concepts/sealing-and-keys.md#the-result-key).
+[Sealing and keys](../concepts/sealing-and-keys.md#the-result-key). A signer whose
+`derivesResultKey()` is `false` is refused with `ValidationError` (`result_key_required`) before
+the prompt; a signature that is not 65 bytes or does not recover to `signer.address` (an
+undeployed smart wallet's ERC-6492 wrapper, say) is refused the same way after it, locally.
 
 If the same address derives a different key within one process (a wallet whose signatures are
 not deterministic), `DerivedKeyMismatch` is raised; pass an explicit cipher instead.

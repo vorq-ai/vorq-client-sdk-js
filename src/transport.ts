@@ -1,31 +1,55 @@
 /**
  * The HTTP transport: one `fetch` wrapper carrying the whole retry policy.
  *
- * Session behaviour arrives as injected hooks rather than as a `Client`
- * reference, so the policy is testable on its own and the handshake — which must
- * not recurse back through this method — stays the `Client`'s.
+ * The sign-in arrives as injected hooks rather than as a `Client` reference, so
+ * the policy is testable on its own.
  */
 
 import { TransportError, errorFromWire, type VorqError } from "./errors.js";
 import { own } from "./own.js";
+import { SIGN_IN_HEADER } from "./siwx.js";
 
 export interface TransportHooks {
-  /** Mint or rotate the session before a request. Called on every request. */
-  ensureSession?(): Promise<void>;
-  /** The current bearer token, or null. */
-  token?(): string | null;
+  /** The `SIGN-IN-WITH-X` value for a gated door: the cached one, or a freshly signed one. */
+  signIn?(): Promise<string>;
   /**
-   * Called at most once per request, on a 401. Resolve `true` if the request
-   * should be retried, `false` to let the 401 stand.
+   * Called at most once per request, on a `401 invalid_sign_in` to a header
+   * this request sent. Resolve `true` to retry with a header `signIn` now
+   * answers, `false` to let the 401 stand.
    *
-   * `staleToken` is the credential *this* request actually sent, which is not
-   * always the one the client currently holds: a concurrent request's 401 may
-   * already have rotated the session while this one was in flight. Handing it
-   * over is what lets the client answer "yours was stale, mine is fresh, go
-   * again" instead of burning a second one-shot nonce to mint a token
-   * equivalent to the one it already has.
+   * `sent` is the header *this* request carried, which is not always the one
+   * the client holds: a concurrent request's 401 may already have re-signed.
    */
-  reauthorize?(staleToken: string | null): Promise<boolean>;
+  signInRefused?(sent: string): Promise<boolean>;
+}
+
+/**
+ * The doors the coordinator gates on `SIGN-IN-WITH-X`. Every other route is
+ * public and goes out unsigned, so a read never prompts a wallet.
+ */
+export const SIGNED_DOORS: ReadonlyArray<readonly [string, string]> = [
+  ["GET", "/v1/balance"],
+  ["POST", "/v1/deposits"],
+  ["POST", "/v1/files"],
+  ["GET", "/v1/files/*"],
+  ["GET", "/v1/files/*/content"],
+  ["POST", "/v1/batches"],
+  ["GET", "/v1/batches"],
+  ["GET", "/v1/batches/*"],
+  ["POST", "/v1/batches/*/cancel"],
+];
+
+/** Whether `method path` is a door that reads the sign-in. `*` is one non-empty segment. */
+export function signedDoor(method: string, path: string): boolean {
+  const segments = path.split("?")[0]!.split("/");
+  return SIGNED_DOORS.some(([m, pattern]) => {
+    const parts = pattern.split("/");
+    return (
+      m === method.toUpperCase() &&
+      parts.length === segments.length &&
+      parts.every((part, i) => (part === "*" ? segments[i] !== "" : part === segments[i]))
+    );
+  });
 }
 
 export interface TransportConfig {
@@ -159,8 +183,9 @@ export class Transport {
    * Issue a request under the narrow retry policy.
    *
    * Retries only when the response carries `x-vorq-retryable: true` **and** the
-   * call opted in. A `401` re-mints the session once — even for a call that
-   * opted out, since nothing was created. In a browser that retryable header is
+   * call opted in. A `401 invalid_sign_in` on a gated door re-signs once — even
+   * for a call that opted out, since the door refused it before reading the
+   * body. In a browser that retryable header is
    * readable only if the coordinator's CORS exposes it; retries that fire in
    * Node and never in a browser are that, and nothing else.
    */
@@ -171,22 +196,22 @@ export class Transport {
     // inherited property is not undefined, so `{ retry = true }` reads a
     // polluted `Object.prototype.retry` as the caller's own. The `body`/`json`
     // pair is the one that matters most: read bare, a polluted prototype puts
-    // bytes nobody wrote on the wire, signed with this session's token — and it
-    // does so on requests whose caller passed no body at all.
+    // bytes nobody wrote on the wire under this wallet's sign-in — and it does
+    // so on requests whose caller passed no body at all.
     //
     // One guard for all six reads, so there is one thing to keep true.
     const stated = <K extends keyof RequestOptions>(key: K): RequestOptions[K] =>
       own(options as Record<string, unknown>, key) as RequestOptions[K];
     const retry = stated("retry") ?? true;
     const allowStatuses = stated("allowStatuses") ?? [];
-    await this.hooks.ensureSession?.();
+    const signs = this.hooks.signIn !== undefined && signedDoor(method, path);
 
-    let reauthed = false;
+    let resigned = false;
     let attempt = 0;
     for (;;) {
       const headers = new Headers(stated("headers"));
-      const token = this.hooks.token?.();
-      if (token) headers.set("Authorization", `Bearer ${token}`);
+      const signIn = signs ? await this.hooks.signIn!() : null;
+      if (signIn !== null) headers.set(SIGN_IN_HEADER, signIn);
       let body = stated("body");
       const json = stated("json");
       if (json !== undefined) {
@@ -216,14 +241,13 @@ export class Transport {
       // intact. Only a response about to be discarded is ever consumed here.
       if (response.ok || allowStatuses.includes(response.status)) return response;
 
-      if (response.status === 401 && !reauthed && this.hooks.reauthorize !== undefined) {
-        reauthed = true;
-        if (await this.hooks.reauthorize(token ?? null)) {
-          // Nothing will read this body, and under undici an unread one holds
-          // its connection until the socket is garbage-collected.
-          void response.body?.cancel();
+      if (response.status === 401 && signIn !== null && !resigned) {
+        resigned = true;
+        const error = await this.errorFor(response);
+        if (error.code === "invalid_sign_in" && (await this.hooks.signInRefused?.(signIn))) {
           continue;
         }
+        throw error;
       }
 
       const retryable = response.headers.get("x-vorq-retryable") === "true";

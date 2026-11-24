@@ -45,8 +45,10 @@ export const MAX_BODY_BYTES = 20 * 1024 * 1024;
 /**
  * What the inline threshold leaves free for everything that is not content.
  *
- * The order, the payment and a 65-byte signature come to well under a KiB. The
- * reserve is far larger than that on purpose: reserving too much costs a
+ * The order, the payment and an owner signature — 65 bytes from a key, up to
+ * the node's `MAX_OWNER_SIG_BYTES` (896, 1792 bytes as hex) from a contract wallet —
+ * come to about 3 KiB. The reserve is far larger than that on purpose, and is
+ * the node's own `ENVELOPE_RESERVE_BYTES`: reserving too much costs a
  * slightly lower threshold, while reserving too little means the client inlines
  * a payload the door then refuses with a `413`.
  */

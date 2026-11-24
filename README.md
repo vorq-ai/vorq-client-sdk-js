@@ -16,9 +16,11 @@ you hold. The coordinator sees routing terms and ciphertext, never a prompt or a
   (`PrivateKeySigner`).
 - Result key derived from the wallet (`deriveResultCipher`): one key to hold and back up.
 - Prices and amounts are USD decimal strings (rates in USD per 1M units); jobs are paid from a
-  prepaid USDC balance, topped up by gasless EIP-3009 deposits and withdrawable at any time;
+  prepaid USDC balance, topped up by gasless EIP-3009 deposits and withdrawn whole on request;
   costs computed locally as exact decimals.
-- `client.balance()`, `client.deposit(amount)`, `client.withdraw(amount)`; `submit` deposits a
+- `client.balance()`, `client.deposit(amount)`, `client.requestWithdrawCall()` (a transaction
+  the owner's wallet sends, paying ETH gas; the whole balance is paid out 24 h later); `submit`
+  deposits a
   shortfall itself unless the client is built with `autoDeposit: false`, which raises
   `InsufficientBalance` instead.
 - Durable jobs: persist the id, re-attach later with `client.job(id)`.
@@ -61,8 +63,9 @@ Use a dedicated wallet funded with your inference budget, never a main wallet's 
 VORQ runs on Base: fund the wallet with USDC on Base (buy or withdraw it to the Base network,
 or bridge it). No ETH is needed: deposits into the prepaid balance are gasless signatures the
 coordinator relays. The first `submit` deposits what the job needs (plus a flat deposit fee);
-`client.deposit("10")` tops up ahead of time and `client.withdraw(amount)` takes the balance
-back.
+`client.deposit("10")` tops up ahead of time. Taking the balance back is a request the wallet
+sends itself (`client.requestWithdrawCall()` builds it), so it needs a little ETH on Base; the
+whole balance is paid out 24 h later.
 
 ## Documentation
 

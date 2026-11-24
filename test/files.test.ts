@@ -3,7 +3,7 @@ import { buildUpload, fetchBlob, resolveGateway, GATEWAY_ATTEMPTS } from "../src
 import { DEFAULT_TIMEOUT_MS } from "../src/transport.js";
 import { NotFoundError, ValidationError, VorqError } from "../src/errors.js";
 // Reuse the harness the submission suites already have — do not build a second one.
-import { clientWithFetch, json as jsonResponse } from "./helpers/submit-harness.js";
+import { TEST_SIGN_IN, clientWithFetch, json as jsonResponse } from "./helpers/submit-harness.js";
 
 const ok = (body: string) => new Response(body, { status: 200 });
 const status = (code: number) => new Response("", { status: code });
@@ -195,8 +195,8 @@ describe("Client.uploadFile", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0].url).toBe("http://node/v1/files");
     expect(seen[0].method).toBe("POST");
-    // Through the transport, so the session travels with it.
-    expect(seen[0].headers.get("authorization")).toBe("Bearer vorq_sess_test");
+    // Through the transport, so the sign-in travels with it.
+    expect(seen[0].headers.get("sign-in-with-x")).toBe(TEST_SIGN_IN);
     // The boundary is fetch's to choose. A content-type set here would carry no
     // boundary and the node's parser would reject the body.
     expect(seen[0].headers.get("content-type")).toBeNull();

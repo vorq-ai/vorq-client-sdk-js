@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 
+import type { SmartAccount } from "viem/account-abstraction";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { expect, it } from "vitest";
 import * as sdk from "../src/index.js";
 
@@ -9,14 +11,15 @@ import * as sdk from "../src/index.js";
  * line, is a break a caller finds at runtime and this test finds first.
  */
 const SURFACE = [
-  "AuthenticationError", "BatchFailed", "BrowserWalletSigner", "Client", "ContainerError",
+  "AccountSigner", "AuthenticationError", "BatchFailed", "BrowserWalletSigner", "Client",
+  "ContainerError",
   "DerivedKeyMismatch", "EmbeddingResult", "EscrowKeyUnverified", "InsufficientBalance",
   "JobError", "JobFailed",
   "JobHandle", "MediaResult", "NoWalletError", "NotFoundError", "PrivateKeySigner",
   "ResultIntegrityError", "SealedBoxCipher", "StateConflictError", "TextResult",
   "TransportError", "ValidationError", "VerificationError", "Verifier", "VorqError",
-  "WaitTimeout", "WalletRejectedError", "deriveResultCipher", "mintSessionToken",
-  "sealingFetch",
+  "WaitTimeout", "WalletRejectedError", "deriveResultCipher", "generateResultKey",
+  "sealingFetch", "signInHeader", "signInSignedByKey",
 ].sort();
 
 /** The namespace by name, for the assertions that iterate `SURFACE`. */
@@ -122,7 +125,7 @@ it("results are real classes", () => {
  */
 it("keeps the aggregate types on the barrel", () => {
   const barrel = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  for (const name of ["JobsSummary", "JobsSummaryModel", "Balance"]) {
+  for (const name of ["JobsSummary", "JobsSummaryModel", "Balance", "WithdrawCall"]) {
     expect(barrel).toMatch(new RegExp(`\\b${name}\\b`));
   }
 });
@@ -141,6 +144,8 @@ it("keeps the aggregate types on the barrel", () => {
  * the end keeps the bindings live if `noUnusedLocals` is ever switched on.
  */
 declare const client: sdk.Client;
+/** A viem smart account: `AccountSigner` must take one as it is. */
+declare const smartAccount: SmartAccount;
 
 async function pinTypeOnlySurface(): Promise<void> {
   const models: sdk.Models = client.models;
@@ -159,8 +164,18 @@ async function pinTypeOnlySurface(): Promise<void> {
   const perModel: sdk.JobsSummaryModel = summary.byModel[0];
   const funds: sdk.Balance = await client.balance();
   await client.deposit(funds.depositFee);
-  await client.withdraw(funds.available);
-  void [models, model, ctx, allowlist, entry, memo, sealArgs, line, options, summary, perModel, funds];
+  const exit: sdk.WithdrawCall = await client.requestWithdrawCall();
+  const payout: sdk.WithdrawCall = await client.withdrawCall(funds.owner as `0x${string}`);
+  const exitAt: Date | null = funds.exitAt;
+  const signIn: sdk.SignInOptions = { domain: "vorq.co", uri: "https://vorq.co", chainId: 8453, ttlSeconds: 300 };
+  const header: string = await sdk.signInHeader(client.signer!, signIn);
+  const byKey: boolean = await sdk.signInSignedByKey(header);
+  const account: sdk.SigningAccount = privateKeyToAccount(generatePrivateKey());
+  const signer: sdk.Signer = new sdk.AccountSigner(account);
+  const smart: sdk.Signer = new sdk.AccountSigner(smartAccount);
+  const held: string | null = client.signInHeader;
+  void [models, model, ctx, allowlist, entry, memo, sealArgs, line, options, summary, perModel, funds,
+    exit, payout, exitAt, signIn, header, byKey, signer, smart, held];
 }
 
 void pinTypeOnlySurface;

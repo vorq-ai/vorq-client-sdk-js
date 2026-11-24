@@ -103,14 +103,19 @@ needs ETH**. Each deposit pays a flat deposit fee, credited to the relayer that 
 rest is your balance.
 
 ```ts
-const funds = await client.balance();   // { balance, reserved, available, depositFee, owner }
+const funds = await client.balance();   // { balance, reserved, available, depositFee, exitAt, owner }
 await client.deposit("10");             // signs $10 + the deposit fee; $10 is credited
-await client.withdraw("4");             // back to the wallet, at any time
+const call = await client.requestWithdrawCall(); // a transaction your wallet sends
 ```
 
 `reserved` is what your open orders will lock when a provider claims them; `available` is the
-rest, what a new submission or a withdrawal can use. Withdrawals are signed by you and relayed
-like deposits.
+rest, what a new submission can use.
+
+A withdrawal takes the whole balance; there is no partial withdrawal. Your wallet sends
+`JobRegistry.requestWithdraw()` itself, so it needs a little ETH on Base for gas. 24 hours later
+the coordinator pays the whole balance to the wallet, and `exitAt` shows when. Until then new
+orders are refused (`409 owner_exiting`). See
+[The prepaid balance](../reference/client.md#the-prepaid-balance).
 
 You rarely deposit by hand. When the quote says the available balance is short, it names the
 deposit to make first, the shortfall plus the deposit fee, and `submit` signs one deposit

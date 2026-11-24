@@ -14,15 +14,13 @@ import {
   CANCEL_TYPES,
   ORDER_TYPES,
   RECEIVE_AUTHORIZATION_TYPES,
-  sessionDomain,
-  SESSION_TYPES,
-  WITHDRAW_TYPES,
   orderDomain,
   paymentDomain,
   type ChainContext,
   type OrderTerms,
 } from "../terms.js";
 import { own } from "../own.js";
+import { asSignature } from "./signature.js";
 import type { Signer } from "./types.js";
 
 /** No wallet is installed, or the wallet exposed no account. */
@@ -71,31 +69,6 @@ function rejected(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === 4001;
 }
 
-/**
- * What a wallet handed back, if it is a signature at all.
- *
- * An unchecked cast is what makes a misbehaving wallet somebody else's bug: a
- * `null`, an object, or a string that is not whole bytes travels as a `Hex` and
- * fails much later — at the `keccak256` in the result cipher's derivation, or
- * inside a caller's own recovery — with a message about hex parsing and no
- * mention of the wallet that caused it. The wallet is named here, where it is
- * still known. No length is fixed: an ERC-1271 smart account answers with a
- * signature that is not 65 bytes.
- */
-function asSignature(result: unknown, wallet: string, what: string): Hex {
-  if (typeof result !== "string" || !/^0x([0-9a-fA-F]{2})+$/.test(result)) {
-    // Not a `WalletRejectedError`: the user declined nothing. The wallet
-    // answered, and what it answered is not a signature.
-    throw new VorqError(
-      `${wallet} answered the ${what} request with ` +
-        `${typeof result === "string" ? JSON.stringify(result) : String(result)}, which is ` +
-        "not a 0x-prefixed signature of whole bytes",
-      { type: "invalid_wallet_response" },
-    );
-  }
-  return result as Hex;
-}
-
 /** Re-raise a wallet's RPC object as one of this SDK's own errors. */
 function wrap(error: unknown, what: string): never {
   if (rejected(error)) {
@@ -132,8 +105,7 @@ function utf8Hex(message: string): Hex {
  * The `EIP712Domain` member list a wallet needs spelled out.
  *
  * viem derives it for a local account; `eth_signTypedData_v4` does not, and it
- * must list exactly the members the domain carries — the session's has no
- * `verifyingContract`.
+ * must list exactly the members the domain carries.
  */
 function domainType(domain: Record<string, unknown>): Array<{ name: string; type: string }> {
   const members: Array<{ name: string; type: string }> = [];
@@ -252,13 +224,6 @@ export class BrowserWalletSigner implements Signer {
     return asSignature(result, this.info.name, primaryType);
   }
 
-  async signNonce(nonce: string, chainId: number): Promise<Hex> {
-    return this.signTyped({ ...sessionDomain(chainId) }, SESSION_TYPES, "VorqSession", {
-      address: this.address,
-      nonce,
-    });
-  }
-
   async signMessage(message: string): Promise<Hex> {
     // `personal_sign` takes the message as hex; passing UTF-8 makes some wallets
     // hash the wrong bytes, and the derived result key then differs by wallet.
@@ -269,12 +234,61 @@ export class BrowserWalletSigner implements Signer {
         params: [utf8Hex(message), this.address],
       });
     } catch (error) {
-      wrap(error, "the key-derivation signature");
+      wrap(error, "the personal_sign signature");
     }
     return asSignature(result, this.info.name, "personal_sign");
   }
 
-  // The four chain-bound methods. The same typed data `PrivateKeySigner`
+  /**
+   * The page's own origin. The coordinator lists the app's origin among the
+   * domains it signs in, and a wallet shows no domain warning for a sign-in that
+   * names the page it is on.
+   *
+   * Own-guarded the way `discover` reads `window`: a realm with no own `window`
+   * has no page, and a polluted prototype must not supply one.
+   */
+  signInOrigin(): string {
+    const win = Object.hasOwn(globalThis, "window")
+      ? (globalThis as { window?: { location?: { origin?: unknown } } }).window
+      : undefined;
+    const origin = win?.location?.origin;
+    if (typeof origin !== "string" || !/^https?:\/\//.test(origin)) {
+      throw new VorqError(
+        "a BrowserWalletSigner signs in to the page it runs on, and this realm has no " +
+          "http(s) page origin",
+        { type: "no_page_origin" },
+      );
+    }
+    return origin;
+  }
+
+  /**
+   * `true` for an account with no code or with an EIP-7702 delegation
+   * (`0xef0100` + 20 bytes: a key that still signs plain ECDSA); `false` for any
+   * other code. A contract wallet's `personal_sign` is checked by ERC-1271, not
+   * recovered, and nothing promises it is the same bytes twice, so a key derived
+   * from it could not be derived again. An undeployed smart wallet has no code
+   * yet; `deriveResultCipher` refuses it by its signature. Read through the
+   * wallet's own provider, at `latest`.
+   */
+  async derivesResultKey(): Promise<boolean> {
+    let code: unknown;
+    try {
+      code = await this.provider.request({ method: "eth_getCode", params: [this.address, "latest"] });
+    } catch (error) {
+      wrap(error, "the account code read");
+    }
+    if (typeof code !== "string" || !/^0x[0-9a-fA-F]*$/.test(code)) {
+      throw new VorqError(
+        `${this.info.name} answered eth_getCode with ${JSON.stringify(code)}, which is not hex`,
+        { type: "invalid_wallet_response" },
+      );
+    }
+    // `0x` from most nodes, `0x0` from some: either is no code.
+    return /^0x0*$/.test(code) || /^0xef0100[0-9a-f]{40}$/i.test(code);
+  }
+
+  // The three chain-bound methods. The same typed data `PrivateKeySigner`
   // builds, routed through `signTyped` so the 4001 mapping and the
   // signature-shape guard apply to these prompts too. Each takes its
   // `ChainContext` explicitly: the two VORQ domains differ in exactly one
@@ -282,15 +296,13 @@ export class BrowserWalletSigner implements Signer {
   // signature that recovers to a stranger.
 
   async signOrderV2(terms: OrderTerms, ctx: ChainContext): Promise<Hex> {
-    return this.signTyped({ ...orderDomain(ctx) }, ORDER_TYPES, "Order", { ...terms.message() });
+    return this.signTyped({ ...orderDomain(ctx) }, ORDER_TYPES, "Order", {
+      ...terms.message(this.address),
+    });
   }
 
   async signCancel(jobId: Hex, issuedAt: bigint, ctx: ChainContext): Promise<Hex> {
     return this.signTyped({ ...orderDomain(ctx) }, CANCEL_TYPES, "Cancel", { jobId, issuedAt });
-  }
-
-  async signWithdraw(amount: bigint, issuedAt: bigint, ctx: ChainContext): Promise<Hex> {
-    return this.signTyped({ ...orderDomain(ctx) }, WITHDRAW_TYPES, "Withdraw", { amount, issuedAt });
   }
 
   /**

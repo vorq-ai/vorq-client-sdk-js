@@ -19,7 +19,7 @@ try {
 
 ```
 VorqError                  # base; .type, .code, .statusCode, .requestId
-├── AuthenticationError    # 401: bad or missing session
+├── AuthenticationError    # 401: a missing or refused SIGN-IN-WITH-X header
 ├── TransportError         # the request never became a response; .cause
 ├── NotFoundError          # 404: unknown job, file, model or batch id
 ├── StateConflictError     # 409: illegal state change, e.g. cancelling a claimed job
@@ -50,11 +50,23 @@ A coordinator error maps by status: `400` → `ValidationError`, `401` → `Auth
 `404` → `NotFoundError`, `409` → `StateConflictError`. Any other status (`403`, `429`, `5xx`, …)
 is a plain `VorqError` with its `statusCode`.
 
+Codes worth branching on:
+
+| Class | `code` | Meaning |
+| --- | --- | --- |
+| `AuthenticationError` | `invalid_sign_in` | The sign-in header was missing, expired, for another domain or chain, or did not verify. A client with a signer has already re-signed once; a client with only a pre-signed `signInHeader` never re-signs. |
+| `StateConflictError` | `wallet_not_deployed` | A contract wallet with no code yet: it can sign in, but cannot deposit or order until it is deployed. |
+| `StateConflictError` | `owner_exiting` | The wallet requested a withdrawal: new orders and batch lines are refused until its whole balance is paid out at `Balance.exitAt`. |
+| `VorqError` (`503`) | `owner_code_read`, `owner_signature_read`, `sign_in_read` | The coordinator could not read the chain to check a signature. Retryable. |
+| `ValidationError` | `result_key_required` | Local: the signer derives no result key and the client was given no `resultKey` or `cipher`. |
+
 ## Classes
 
 - **`TransportError`**: DNS, refused connection, TLS, timeout or abort. The original error is on
   `.cause`. Never retried automatically.
 - **`ValidationError`**: a `400`, and every local refusal: a submission without signer and cipher,
+  a gated request with neither a signer nor a `signInHeader`, a contract-wallet signer with no
+  `resultKey`,
   a malformed rate or unit count, a param the model's schema refuses, a reasoning budget that
   consumes the whole output cap, a reference asset over a limit, `confidential: true` without a
   verifier, a cancel without a wallet or with a drifted clock, an invalid batch window or line.
@@ -108,9 +120,6 @@ try {
   } else throw error;
 }
 ```
-
-A withdrawal over the available balance is the coordinator's refusal instead: a
-`StateConflictError` whose `.code` is `"insufficient_balance"`.
 
 ## Plain `Error`
 

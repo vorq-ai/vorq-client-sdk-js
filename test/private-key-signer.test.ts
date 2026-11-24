@@ -1,41 +1,21 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { hashTypedData, recoverTypedDataAddress } from "viem";
+import { recoverTypedDataAddress } from "viem";
 import { describe, expect, it } from "vitest";
 import { PrivateKeySigner } from "../src/signer/private-key.js";
 import {
   ChainContext,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
-  WITHDRAW_TYPES,
   orderDomain,
-  sessionDomain,
-  SESSION_TYPES,
   paymentDomain,
 } from "../src/terms.js";
 
 /**
- * Anvil account index 4 — the wallet `signing-v3.json`'s `session` case was
+ * Anvil account index 4 — the wallet `signing-v3.json`'s client cases are
  * signed with. The vectors are the contract; this key is how this repo reaches
  * the same bytes as the contracts that generated them.
  */
 const KEY = "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a" as const;
 const ADDRESS = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65";
-
-const vectors = JSON.parse(
-  readFileSync(fileURLToPath(new URL("./vectors/signing-v3.json", import.meta.url)), "utf8"),
-) as {
-  chain_id: number;
-  cases: Array<{
-    name: string;
-    typed_data: { types: Record<string, unknown>; primaryType: string; domain: unknown; message: unknown };
-    digest: string;
-    signer: string;
-    signature: string;
-  }>;
-};
-
-const sessionCase = vectors.cases.find((c) => c.name === "session")!;
 
 const CTX = ChainContext.fromWire({
   chain_id: 84532,
@@ -108,50 +88,6 @@ describe("PrivateKeySigner", () => {
   });
 });
 
-describe("the session handshake vector", () => {
-  it("reproduces signing-v3.json's session signature byte for byte", async () => {
-    const signer = new PrivateKeySigner(KEY);
-    const signature = await signer.signNonce(
-      (sessionCase.typed_data.message as { nonce: string }).nonce,
-      vectors.chain_id,
-    );
-    expect(signature).toBe(sessionCase.signature);
-  });
-
-  it("signs under the chain-bound domain, which recovers to the wallet", async () => {
-    const signer = new PrivateKeySigner(KEY);
-    const nonce = "vorq-session-nonce-0001";
-    const signature = await signer.signNonce(nonce, CTX.chainId);
-    const recovered = await recoverTypedDataAddress({
-      domain: sessionDomain(CTX.chainId),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: { address: signer.address, nonce },
-      signature,
-    });
-    expect(recovered.toLowerCase()).toBe(ADDRESS.toLowerCase());
-  });
-
-  it("binds chainId to the deployment's chain; a login for another chain is a different digest", async () => {
-    const nonce = "vorq-session-nonce-0001";
-    const otherChain = hashTypedData({
-      domain: sessionDomain(1),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: { address: ADDRESS, nonce },
-    });
-    expect(otherChain).not.toBe(sessionCase.digest);
-    expect(
-      hashTypedData({
-        domain: sessionDomain(vectors.chain_id),
-        types: SESSION_TYPES,
-        primaryType: "VorqSession",
-        message: { address: ADDRESS, nonce },
-      }),
-    ).toBe(sessionCase.digest);
-  });
-});
-
 describe("signMessage", () => {
   it("is EIP-191 personal_sign, deterministic, and matches the Python SDK's bytes", async () => {
     const signer = new PrivateKeySigner(KEY);
@@ -221,20 +157,6 @@ describe("the three chain-bound methods", () => {
       });
     expect(await recoverTo(CTX.jobRegistry)).toBe(ADDRESS);
     expect(await recoverTo(CTX.usdc)).not.toBe(ADDRESS);
-  });
-
-  it("signs a withdrawal over Withdraw(amount, issuedAt) on the JobRegistry's domain", async () => {
-    const signer = new PrivateKeySigner(KEY);
-    const signature = await signer.signWithdraw(5_000_000n, 1_800_000_000n, CTX);
-    const recovered = await recoverTypedDataAddress({
-      domain: orderDomain(CTX),
-      types: WITHDRAW_TYPES,
-      primaryType: "Withdraw",
-      message: { amount: 5_000_000n, issuedAt: 1_800_000_000n },
-      signature,
-    });
-    expect(recovered).toBe(ADDRESS);
-    expect(await signer.signWithdraw(5_000_000n, 1_800_000_001n, CTX)).not.toBe(signature);
   });
 
   it("signs a cancel over the issuedAt it was given, not a fresh clock", async () => {

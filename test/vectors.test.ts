@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { hashTypedData, recoverTypedDataAddress, type Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
+import { AccountSigner } from "../src/signer/account.js";
 import { PrivateKeySigner } from "../src/signer/private-key.js";
 import {
   CANCEL_TYPES,
@@ -10,8 +11,6 @@ import {
   ORDER_TYPES,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
-  SESSION_TYPES,
-  WITHDRAW_TYPES,
   orderDomain,
   paymentDomain,
 } from "../src/terms.js";
@@ -145,18 +144,18 @@ describe("signing-v3 tables and digests", () => {
       ["order-designated", ORDER_TYPES],
       ["cancel", CANCEL_TYPES],
       ["payment-authorization", RECEIVE_AUTHORIZATION_TYPES],
-      ["session", SESSION_TYPES],
     ];
 
     it.each(TABLES)("%s matches this SDK's table member for member", (name, table) => {
       expect(table).toEqual(localTypes(name));
     });
 
-    it("Order has nine members and no CID of any spelling", () => {
+    it("Order has the owner first, ten members, and no CID of any spelling", () => {
       // The single most tempting wrong move in this spec. The contract stores a
       // taskCid on the row and does not hash it; the case carries it in `extra`.
       const members = localTypes("order-designated").Order!.map((m) => m.name);
-      expect(members).toHaveLength(9);
+      expect(members).toHaveLength(10);
+      expect(members[0]).toBe("owner");
       expect(members).not.toContain("taskCid");
       expect(CASES["order-designated"]!.extra?.task_cid).toBeTruthy();
     });
@@ -172,6 +171,10 @@ describe("signing-v3 tables and digests", () => {
       async (name) => {
         const signature = await new PrivateKeySigner(LOCAL_KEY).signOrderV2(orderTerms(name), CTX);
         expect(await recoverAgainstVector(name, signature)).toBe(LOCAL.address);
+        // The owner the signer fills in is the one the vector signs.
+        expect(message(name).owner).toBe(LOCAL.address);
+        // An AccountSigner over the same key reaches the same bytes.
+        expect(await new AccountSigner(LOCAL).signOrderV2(orderTerms(name), CTX)).toBe(signature);
         // And the domain we build is the one the file publishes.
         expect(orderDomain(CTX)).toEqual(CASES[name]!.typed_data.domain);
       },
@@ -207,31 +210,6 @@ describe("signing-v3 tables and digests", () => {
       const m = message("payment-authorization");
       expect(m.to).toBe(CTX.jobRegistry);
       expect(m.validAfter).toBe(0n);
-    });
-
-    describe("withdraw", () => {
-      it("matches this SDK's table member for member, on the JobRegistry's domain", () => {
-        expect(WITHDRAW_TYPES).toEqual(localTypes("withdraw"));
-        expect(orderDomain(CTX)).toEqual(CASES.withdraw!.typed_data.domain);
-      });
-
-      it("signWithdraw lands on the withdraw digest", async () => {
-        const m = message("withdraw");
-        const signature = await new PrivateKeySigner(LOCAL_KEY).signWithdraw(
-          m.amount as bigint,
-          m.issuedAt as bigint,
-          CTX,
-        );
-        expect(await recoverAgainstVector("withdraw", signature)).toBe(LOCAL.address);
-        expect(
-          hashTypedData({
-            domain: CASES.withdraw!.typed_data.domain,
-            types: localTypes("withdraw"),
-            primaryType: "Withdraw",
-            message: m,
-          } as Parameters<typeof hashTypedData>[0]),
-        ).toBe(CASES.withdraw!.digest);
-      });
     });
 
     it("the file's own payloads hash to the digests it publishes", () => {

@@ -65,7 +65,7 @@ const signer = new PrivateKeySigner();
 // other's results.
 const cipher = await deriveResultCipher(signer);
 const client = new Client({ baseUrl, signer, cipher });
-await client.ensureSession();
+await client.signIn();
 
 console.log("wallet    :", signer.address);
 console.log("result key:", cipher.publicKey);

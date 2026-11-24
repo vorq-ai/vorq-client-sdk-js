@@ -25,7 +25,7 @@ else before reading its body. A how-to is in
 | `fetch` | `typeof fetch` | The underlying transport. |
 | `client` | `Client` | An existing client, **instead of** all options above. Passing both throws `Error`. |
 
-One `Client` backs the returned function for its whole life, so the session, chain context and
+One `Client` backs the returned function for its whole life, so the sign-in header, chain context and
 verified escrow key are reused across calls.
 
 ## Intercepted routes
@@ -92,8 +92,9 @@ Matched on method **and** exact path:
 | `GET /v1/files/{id}`, `GET /v1/files/{id}/content` | File metadata, and output that was sealed before it was written. |
 | `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | A status read and a cancel. |
 
-A forwarded request is re-sent with the wallet session: your `openai` client's `Authorization`
-and other headers are dropped. The response keeps its body, status and content type, plus
+A forwarded request is re-sent by the client, with the wallet's
+[sign-in header](./client.md#the-sign-in-header) on the account doors (`/v1/batches`,
+`/v1/files`): your `openai` client's `Authorization` and other headers are dropped. The response keeps its body, status and content type, plus
 `x-request-id`, and no other headers.
 
 **Every other route answers `400` before its body is read**, so nothing leaves your process. That

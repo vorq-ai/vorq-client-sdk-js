@@ -16,6 +16,50 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
+## [0.4.0] — Unreleased
+
+### Changed
+
+- **Breaking:** sessions are gone. A gated door (`/v1/balance`, `/v1/deposits`, `/v1/files`,
+  `/v1/batches`) carries the x402 `SIGN-IN-WITH-X` header
+  (CAIP-122, EIP-4361 text) signed with `personal_sign`; every other route goes out unsigned.
+  A header lives `signInTtlSeconds` (default 300, 3600 for `BrowserWalletSigner`, at most
+  3600), is re-signed a minute before it expires, and is re-signed once on a
+  `401 invalid_sign_in`. Removed: `mintSessionToken`, `Client.fromSessionToken`,
+  `Client.sessionToken`, `Client.ensureSession`, the `sessionToken` option and
+  `Signer.signNonce`. Added: `signInHeader()`, `Client.signIn()`, the `Client.signInHeader`
+  getter and the `signInHeader` option (a pre-signed header for a keyless process).
+- **Breaking:** `Order` signs `owner` as its first member, filled in by the signer. Matches the
+  redeployed JobRegistry.
+- **Breaking:** a withdrawal is a full-balance exit the owner requests itself.
+  `client.withdraw(amount)`, `Signer.signWithdraw`, the `Withdraw` typed data and
+  `POST /v1/withdrawals` are removed. `client.requestWithdrawCall()` builds
+  `JobRegistry.requestWithdraw()` for the owner's wallet to send (it pays ETH gas); 24 h later
+  the whole balance is paid to the owner, and new orders are refused meanwhile
+  (`409 owner_exiting`). `client.withdrawCall(owner)` builds `JobRegistry.withdraw(owner)`, the
+  payout anyone may send once the exit time has passed. Both answer `{ to, data, value: 0n }`;
+  nothing is signed or sent. There is no partial withdrawal.
+- **Breaking:** `Signer` gains `derivesResultKey()` and the optional `signInOrigin()`.
+  `BrowserWalletSigner` signs in to the page's origin. A wallet derives its result key only if
+  its signature is plain ECDSA recovering to its own address: `BrowserWalletSigner` refuses
+  code other than an EIP-7702 delegation before the prompt, and `deriveResultCipher` refuses a
+  signature that is not 65 bytes or recovers to another address (an undeployed smart wallet)
+  after it, both with `result_key_required`.
+- `balance()` sends no `owner`: the coordinator answers for the signed-in wallet.
+- **Breaking:** `Balance` gains `exitAt` (`Date | null`): when a requested withdrawal pays out.
+
+### Added
+
+- `AccountSigner` over any viem account, smart accounts included; owner signatures of any
+  length.
+- `generateResultKey()` and the `resultKey` option. A signer that derives no result key (a
+  contract wallet, any `AccountSigner`) raises `ValidationError` (`result_key_required`)
+  without one.
+- `signInSignedByKey(header)`: whether a `SIGN-IN-WITH-X` header's signature is 65 bytes and
+  recovers to its address, so a page tells a deriving wallet from one that needs
+  `generateResultKey()` without a prompt.
+- The `WithdrawCall` type, the answer of `requestWithdrawCall()` and `withdrawCall(owner)`.
+
 ## [0.3.1] — 2026-11-19
 
 ### Changed

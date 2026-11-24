@@ -532,7 +532,7 @@ export function sealingFetch(options: SealingFetchOptions = {}): SealingFetch {
         `'client' and ${supplied.map((key) => `'${key}'`).join(", ")}.`,
     );
   }
-  // One client for the life of this function: the session token, the chain
+  // One client for the life of this function: the sign-in header, the chain
   // context and the verified escrow key all survive between calls, which is
   // the whole reason those caches exist. The authority builds one per request
   // because its transport is sync and each call needs its own event loop; this
@@ -828,9 +828,9 @@ export function sealingFetch(options: SealingFetchOptions = {}): SealingFetch {
     const body = text === "" ? undefined : await parseBody(async () => text);
     let upstream: Response;
     try {
-      // The caller's Authorization header is intentionally dropped: session
-      // auth rides the wallet underneath, minted and rotated by the client, so
-      // the request re-authenticates rather than replays a token.
+      // The caller's Authorization header is intentionally dropped: the
+      // sign-in rides the wallet underneath, signed and refreshed by the
+      // client on the gated doors, so nothing the caller holds is replayed.
       upstream = await client.request(method, pathname, {
         json: body,
         params: Object.keys(params).length > 0 ? params : undefined,

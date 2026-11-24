@@ -4,8 +4,9 @@
  */
 
 import { hexToBytes, keccak256 } from "viem";
-import { VorqError } from "../errors.js";
+import { ValidationError, VorqError } from "../errors.js";
 import { own } from "../own.js";
+import { signedByKey } from "../signer/signature.js";
 import type { Cipher, Signer } from "../signer/types.js";
 import { toHex } from "./bytes.js";
 import { DERIVATION_MESSAGE } from "./domains.js";
@@ -173,8 +174,33 @@ export function resetDerivedKeyCache(): void {
 }
 
 /**
+ * A fresh result key: 64 hex characters of X25519 private key, for
+ * `new Client({ resultKey })`. A signer that does not derive one — a contract
+ * wallet, any `AccountSigner` — needs it, and the caller keeps it: results
+ * sealed to it open only with it.
+ */
+export function generateResultKey(): string {
+  return SealedBoxCipher.generate().privateKeyHex;
+}
+
+function resultKeyRequired(address: string): ValidationError {
+  return new ValidationError(
+    `${address} derives no result key (its signature is not plain ECDSA by its own key): pass ` +
+      "resultKey: generateResultKey() and keep it, since results sealed to it open only with it",
+    { type: "invalid_request_error", code: "result_key_required" },
+  );
+}
+
+/**
  * The wallet-derived result cipher (spec D11): X25519 from `keccak256` of a
  * deterministic signature over `DERIVATION_MESSAGE`.
+ *
+ * **One rule: a wallet derives its result key only if its signature is plain
+ * ECDSA recovering to its own address.** `derivesResultKey()` refuses a deployed
+ * contract wallet before any prompt; the signature itself is then checked
+ * locally — 65 bytes, recovers to `signer.address` — which refuses what no code
+ * read can see, such as an undeployed smart wallet's ERC-6492 wrapper. A
+ * refused signer's client passes `resultKey: generateResultKey()` instead.
  *
  * **Reproducibility rests entirely on RFC 6979 deterministic ECDSA.** That is
  * true of every wallet in practice and is guaranteed by no specification: a
@@ -188,9 +214,13 @@ export function resetDerivedKeyCache(): void {
  * a browser cannot open a result a Node client sealed.
  */
 export async function deriveResultCipher(
-  signer: Pick<Signer, "address" | "signMessage">,
+  signer: Pick<Signer, "address" | "signMessage" | "derivesResultKey">,
 ): Promise<SealedBoxCipher> {
+  if (!(await signer.derivesResultKey())) throw resultKeyRequired(signer.address);
   const signature = await signer.signMessage(DERIVATION_MESSAGE);
+  if (!(await signedByKey(signer.address, DERIVATION_MESSAGE, signature))) {
+    throw resultKeyRequired(signer.address);
+  }
   const scalar = keccak256(signature);
   const cipher = SealedBoxCipher.fromSeed(hexToBytes(scalar));
 

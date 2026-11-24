@@ -56,6 +56,7 @@ const orderSigner = (wire: Wire, domain: ReturnType<typeof orderDomain>) =>
     types: ORDER_TYPES,
     primaryType: "Order",
     message: {
+      owner: wire.owner,
       c: wire.c,
       modelId: wire.model_id,
       slaSecs: wire.sla_secs,

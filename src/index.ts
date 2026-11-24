@@ -6,11 +6,11 @@
  * nothing more, so a deep import is not a thing this package promises to keep
  * working.
  */
-export { Client, mintSessionToken } from "./client.js";
+export { Client } from "./client.js";
 export type {
   Allowlist, AllowlistEntry, Ask, AskBook, Balance, ClientJob, ClientOptions, EscrowKeyAnnouncement,
   EvmJob, JobBook, JobQuery, JobsSummary, JobsSummaryModel, PagedListing,
-  ProviderRecord, SealedLine, SealLineArgs, SealMemo, SubmitArgs, VorqFile,
+  ProviderRecord, SealedLine, SealLineArgs, SealMemo, SubmitArgs, VorqFile, WithdrawCall,
 } from "./client.js";
 
 // The rest of what a public `Client` member hands back or takes. Without these
@@ -38,13 +38,18 @@ export type { Rates } from "./results.js";
 // what a caller needs from them is the name to annotate with.
 export type { BatchPage, BatchResult, BatchSubmitOptions, Batches, BatchHandle } from "./batches.js";
 
+export { signInHeader, signInSignedByKey } from "./siwx.js";
+export type { SignInOptions } from "./siwx.js";
+
+export { AccountSigner } from "./signer/account.js";
+export type { SigningAccount } from "./signer/account.js";
 export { BrowserWalletSigner } from "./signer/browser-wallet.js";
 export { PrivateKeySigner } from "./signer/private-key.js";
 export type { DiscoveredWallet, Eip1193Provider } from "./signer/browser-wallet.js";
 export type { PrivateKeySignerOptions } from "./signer/private-key.js";
 export type { Cipher, Signer } from "./signer/types.js";
 
-export { deriveResultCipher, SealedBoxCipher } from "./crypto/cipher.js";
+export { deriveResultCipher, generateResultKey, SealedBoxCipher } from "./crypto/cipher.js";
 
 export { Verifier } from "./verify.js";
 export type { VerifierOptions } from "./verify.js";

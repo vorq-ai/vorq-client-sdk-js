@@ -1,6 +1,6 @@
 ---
 title: Client
-description: The Client constructor and options, sessions, the retry policy, files, result bytes and low-level requests.
+description: The Client constructor and options, the sign-in header, the retry policy, files, result bytes and low-level requests.
 ---
 
 The public surface is exactly what `@vorq-ai/client-sdk` exports. Deep imports into `dist/` are not
@@ -14,15 +14,16 @@ else: it holds no RPC endpoint or storage credential and builds no transaction.
 
 ```ts
 new Client(options?: ClientOptions)
-Client.fromSessionToken(token: string, options?: ClientOptions)
 ```
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `baseUrl` | `string` | `"https://api.vorq.co"` | The coordinator origin. Trailing slashes are stripped. |
-| `signer` | `Signer` | Node: a `PrivateKeySigner` over `$VORQ_WALLET_KEY` when it is set | The wallet. Signs the session handshake, every order, every deposit, withdrawal and cancel. Required to submit, cancel or touch the balance. |
+| `signer` | `Signer` | Node: a `PrivateKeySigner` over `$VORQ_WALLET_KEY` when it is set | The wallet. Signs the sign-in header, every order, every deposit and cancel. Required to submit, cancel or touch the balance. |
+| `signInHeader` | `string` | — | A pre-signed `SIGN-IN-WITH-X` value, for a process that holds no key or a page restoring its sign-in. See [The sign-in header](#the-sign-in-header). |
+| `signInTtlSeconds` | `number` | `300`; `3600` for `BrowserWalletSigner` | How long each header the client signs stays valid, in whole seconds, 1 to 3600. |
 | `cipher` | `Cipher` | derived from the signer | Opens results; its public key is sealed into every submission. Without one, the client derives it from the signer on first use (`deriveResultCipher`: one wallet signature). |
-| `sessionToken` | `string` | — | A pre-minted `vorq_sess_…` token, used as-is. Same as `Client.fromSessionToken`. |
+| `resultKey` | `string` | — | A result key from `generateResultKey()`, instead of `cipher`. Required for a signer that derives none: a contract wallet, any `AccountSigner`. See [Signers and ciphers](./signers-and-ciphers.md#result-keys). |
 | `verifier` | `Verifier \| null` | `null` | Attestation checks. Required for open orders and `confidential: true`. See [Verifier](./verifier.md). |
 | `gateway` | `string` | `$VORQ_PIN_GATEWAY`, then `"https://ipfs.filebase.io"` | Storage gateway for result bytes. An empty string disables the read path. |
 | `fetch` | `typeof fetch` | the platform's | Custom transport: a proxy, an instrumented `fetch`, a test double. |
@@ -31,83 +32,120 @@ Client.fromSessionToken(token: string, options?: ClientOptions)
 | `clock` | `() => number` | wall clock, seconds | Time source for the escrow-key cache. |
 | `autoDeposit` | `boolean` | `true` | Deposit the quoted shortfall before posting a job or uploading a batch. `false` raises [`InsufficientBalance`](./errors.md#insufficientbalance) instead. See [The prepaid balance](#the-prepaid-balance). |
 
-Every option is optional. A client with neither `signer` nor `sessionToken` can still make the
-unauthenticated reads (models, chain and market data).
+Every option is optional. A client with neither `signer` nor `signInHeader` can still make every
+public read (models, chain and market data, jobs and their results). Giving both `cipher` and
+`resultKey` raises `ValidationError`.
 
 ## Members
 
 | Member | Meaning |
 | --- | --- |
 | `baseUrl`, `signer`, `cipher`, `verifier`, `autoDeposit` | As constructed (`null` when not given). |
-| `sessionToken` | The current token, or `null`. |
+| `signInHeader` | The held `SIGN-IN-WITH-X` value, or `null` before a gated request has signed one. |
 | `models` | [Models](./models.md). |
 | `batches` | [Batches](./batches.md). |
 | `submit(args)` | Submit a job. See [Submit](./submit.md). |
 | `job(jobId)` | A `JobHandle` for a stored id, no network call. See [Jobs and results](./jobs-and-results.md). |
-| `balance()`, `deposit(amount)`, `withdraw(amount)` | See [The prepaid balance](#the-prepaid-balance). |
+| `balance()`, `deposit(amount)`, `requestWithdrawCall()`, `withdrawCall(owner)` | See [The prepaid balance](#the-prepaid-balance). |
 | `chainContext()`, `asks()`, `jobs()`, `jobsSummary()`, `evmJob()`, `providers()`, `allowlist()`, `escrowKey()` | See [Chain and market reads](./chain-and-market.md). |
 | `uploadFile()`, `file()`, `fileContent()` | See [Files](#files). |
 | `fetchBlob(cid)` | See [Reading result bytes](#reading-result-bytes). |
 | `json()`, `request()` | See [Low-level requests](#low-level-requests). |
 | `sealLine()`, `payLine()` | Low-level batch assembly. See [Submit](./submit.md#low-level-sealing). |
-| `ensureSession()` | Mint or rotate the session now. |
+| `signIn()` | The header for a gated door: the held one, or a freshly signed one. |
 
-## Sessions
+## The sign-in header
 
-A client with a `signer` authenticates by wallet: `GET /auth/nonce`, a `VorqSession` EIP-712
-signature on the deployment's chain, then `POST /auth/session` returns a bearer token.
+The account doors — `/v1/balance`, `/v1/deposits`, `/v1/files` and
+`/v1/batches` — read the x402 Sign-In-With-X header: `SIGN-IN-WITH-X: base64(JSON)`, a CAIP-122
+sign-in whose text for an `eip155` chain is an EIP-4361 message, signed with `personal_sign`. A
+smart-contract wallet's signature is checked with ERC-1271 (ERC-6492 before it is deployed).
+There is no session: the header is stateless and reusable until it expires. Every other route
+goes out unsigned, so a read never prompts a wallet.
 
-- `ensureSession()` runs before every request. It mints on first use and re-mints 60 seconds
-  before the token expires; concurrent requests share one mint.
-- A `401` re-mints once and re-sends the request, even one that is otherwise never retried.
-- `Client.fromSessionToken(token)` uses the token as-is and never rotates it. Without a signer, a
-  `401` raises `AuthenticationError`; with one, it re-mints once. `submit` still needs the
-  signer and cipher.
+- The client signs a header on the first gated request: `domain` and `uri` are the coordinator's
+  host and origin (`BrowserWalletSigner`: the page's), `chainId` is `eip155:<id>` from
+  `GET /evm/chain`, and it lives `signInTtlSeconds`.
+- The header is reused, and re-signed 60 seconds before it expires; concurrent requests share one
+  signature.
+- A `401 invalid_sign_in` re-signs once and re-sends the request, even one that is otherwise
+  never retried. A second `401` raises `AuthenticationError`.
+- A `signInHeader` given without a signer is used as it is until it expires, then refused with
+  `AuthenticationError`. With a signer beside it, it is re-signed like any other.
+- A single-label host (`http://coordinator:8402`) cannot be named in EIP-4361; use a dotted host
+  or `localhost`.
 
 ```ts
-mintSessionToken({ signer, baseUrl?, fetch? }): Promise<string>
+signInHeader(signer: Signer, options: SignInOptions): Promise<string>
 ```
 
-Runs the handshake once and returns the token, for pointing another HTTP client at the
-coordinator. `baseUrl` defaults to `"https://api.vorq.co"`.
+Signs one header, for pointing another HTTP client at the coordinator. `SignInOptions`:
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `domain` | `string` | The host, with its port if any. Must be one the coordinator accepts. |
+| `uri` | `string` | The origin, e.g. `"https://api.vorq.co"`. Its host must equal `domain`. |
+| `chainId` | `number` | The deployment's chain, from `GET /evm/chain`. |
+| `ttlSeconds` | `number` | Whole seconds, 1 to 3600. |
+| `statement` | `string` | Optional line shown in the wallet prompt. |
+| `now` | `number` | Unix milliseconds it is issued at. Defaults to now. |
 
 ## The prepaid balance
 
 ```ts
 client.balance(): Promise<Balance>
 client.deposit(amount: string): Promise<Balance>
-client.withdraw(amount: string): Promise<Balance>
+client.requestWithdrawCall(): Promise<WithdrawCall>
+client.withdrawCall(owner: Address): Promise<WithdrawCall>
 ```
 
 Jobs are paid from a balance the JobRegistry holds for the signer's wallet; see
-[Pricing and payment](../concepts/pricing-and-payment.md#the-prepaid-balance). All three need a
-signer and answer the balance after the call.
+[Pricing and payment](../concepts/pricing-and-payment.md#the-prepaid-balance). `balance` and
+`deposit` need a sign-in and answer the balance after the call; `deposit` also needs a signer.
 
-- `balance()` is `GET /v1/balance?owner=<signer>`.
+- `balance()` is `GET /v1/balance`, for the signed-in wallet.
 - `deposit(amount)` credits `amount`, a USD decimal string above `"0"`. It reads the deposit fee
   from `balance()`, signs one EIP-3009 deposit authorization for `amount` plus that fee (random
   nonce, valid for one hour) and sends it to `POST /v1/deposits`, which relays it. Gasless: the
   wallet needs USDC and no ETH.
-- `withdraw(amount)` signs `Withdraw(amount, issuedAt)` and sends it to `POST /v1/withdrawals`.
-  More than `available` is refused with a `409` (`StateConflictError`, `code`
-  `insufficient_balance`).
+- `requestWithdrawCall()` builds `JobRegistry.requestWithdraw()` for the owner's own wallet to
+  send; the contract takes `msg.sender` as the owner. 24 hours later the whole balance is paid to
+  the owner; there is no partial withdrawal. Until then `exitAt` is set and new orders and batch
+  lines are refused with `409 owner_exiting`. The sending wallet needs a little ETH on Base for
+  gas.
+- `withdrawCall(owner)` builds `JobRegistry.withdraw(address owner)`, the payout of the owner's
+  whole balance once `exitAt` has passed. The coordinator sends it; anyone may, so send it from
+  the owner's wallet if nothing has paid it.
+- Both need no signer and no sign-in, read only `GET /evm/chain`, and send nothing.
 
-Deposits and withdrawals are never retried. `Balance`:
+```ts
+interface WithdrawCall { to: Address; data: Hex; value: bigint } // value is 0n
+
+const call = await client.requestWithdrawCall();
+await walletClient.sendTransaction({ account, ...call });            // viem
+await provider.request({                                              // a browser wallet
+  method: "eth_sendTransaction",
+  params: [{ from: address, to: call.to, data: call.data, value: "0x0" }],
+});
+```
+
+Deposits are never retried. `Balance`:
 
 | Member | Type | Meaning |
 | --- | --- | --- |
 | `owner` | `string` | The wallet. |
 | `balance` | `string` | USD the JobRegistry holds for the wallet. |
 | `reserved` | `string` | USD your open orders will lock when claimed. |
-| `available` | `string` | `balance − reserved`: what a submission or a withdrawal can use. |
+| `available` | `string` | `balance − reserved`: what a submission can use. |
 | `depositFee` | `string` | USD taken from each deposit. |
+| `exitAt` | `Date \| null` | When a requested withdrawal pays out the whole balance, or `null` with none pending. |
 
 ## Retry policy
 
 - A request is retried **only** when the response carries `x-vorq-retryable: true`, up to
   `maxRetries` times, with backoff `0.5 · 2^attempt + uniform(0, 0.25)` seconds.
 - **Requests that create something are never retried**: job submissions, deposits,
-  withdrawals, file uploads, batch creation and batch cancel. A job cancel follows the normal policy, since a job cannot be
+  file uploads, batch creation and batch cancel. A job cancel follows the normal policy, since a job cannot be
   cancelled twice.
 - **Network failures are never retried.** A request that never became a response raises
   `TransportError`. (A submission reconciles a dropped connection itself; see
@@ -158,7 +196,7 @@ id is the entitlement. `handle.result()` and batch results call this for you.
   result may still be propagating. Any other error status raises at once.
 
 ```ts
-const client = Client.fromSessionToken(token, {
+const client = new Client({
   baseUrl: "https://api.vorq.co",
   cipher,                              // needed to open the result
   gateway: "https://ipfs.filebase.io",
@@ -173,7 +211,7 @@ client.json<T>(method: string, path: string, options?: RequestOptions): Promise<
 client.request(method: string, path: string, options?: RequestOptions): Promise<Response>
 ```
 
-Any coordinator route, with the session and retry policy applied. A non-2xx response raises the
+Any coordinator route, with the sign-in (on a gated door) and retry policy applied. A non-2xx response raises the
 matching [error](./errors.md) unless its status is in `allowStatuses`.
 
 `RequestOptions`:

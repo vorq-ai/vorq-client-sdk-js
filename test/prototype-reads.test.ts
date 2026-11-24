@@ -127,7 +127,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { Client, DEFAULT_BASE_URL, mintSessionToken } from "../src/client.js";
+import { Client, DEFAULT_BASE_URL } from "../src/client.js";
 import { toBase64 } from "../src/crypto/bytes.js";
 import {
   EscrowKeyUnverified,
@@ -2515,54 +2515,34 @@ describe("client — the catalog id an order is signed over, and the answer it c
   });
 });
 
-describe("client — the handshake", () => {
-  const authed = (nonce: unknown, session: unknown): Route[] => [
-    [/\/auth\/nonce/, () => json(nonce)],
-    [/\/auth\/session/, () => json(session)],
-  ];
-
-  // Site: `own(body, field)` in `handshake`'s `required`.
-  it("accepts no session token from the prototype", async () => {
-    // A bare dynamic index lets a polluted `Object.prototype.token` satisfy the
-    // malformed-response check, so an inherited string is stored and sent as
-    // this client's bearer token.
-    const { client: c } = client([
-      ...authed({ nonce: "n", chain_id: 84532 }, {}),
-      [/\/v1\/models/, () => json(MODELS)],
-    ]);
-    await pollutedAsync("token", "vorq_sess_attacker", async () => {
-      await expect(c.request("GET", "/v1/models")).rejects.toThrow(/no usable `token`/);
+describe("client — the sign-in header", () => {
+  // Site: `Object.hasOwn(fields, "expirationTime")` in `signInExpiry`.
+  it("reads no header expiry from the prototype", async () => {
+    // A pre-signed value with no expiry of its own is not a header; an inherited
+    // one would make it look like one that lives forever.
+    const bare = Buffer.from(JSON.stringify({ domain: "node" })).toString("base64");
+    await pollutedAsync("expirationTime", "2100-01-01T00:00:00.000Z", async () => {
+      expect(() => new Client({ baseUrl: "http://node", signInHeader: bare })).toThrow(ValidationError);
     });
   });
 
-  // Site: `own(payload, "expires_at")` in `handshake`.
-  it("reads no session expiry from the prototype", async () => {
-    // An expiry in the past from the prototype makes every request re-mint,
-    // burning a fresh nonce per call.
-    const { client: c, calls } = client([
-      ...authed({ nonce: "n", chain_id: 84532 }, { token: "t" }),
-      [/\/v1\/models/, () => json(MODELS)],
-    ]);
-    await pollutedAsync("expires_at", 1, async () => {
-      await c.request("GET", "/v1/models");
-      await c.request("GET", "/v1/models");
-    });
-    expect(calls.filter((call) => call.url.includes("/auth/nonce"))).toHaveLength(1);
-  });
-
-  // Site: `own(rec, …)` in `mintSessionToken`.
-  it("mints against no base URL or transport from the args' prototype", async () => {
-    const { impl, calls } = scriptedFetch(authed({ nonce: "n", chain_id: 84532 }, { token: "vorq_sess_ok" }));
-    const poisoned = vi.fn();
+  // Site: `opt("signInHeader")` / `opt("signInTtlSeconds")` in the constructor.
+  it("signs in with no header or lifetime from the prototype", async () => {
+    const { impl, calls } = scriptedFetch(baseRoutes());
+    const c = new Client({ baseUrl: "http://node.test", signer: new PrivateKeySigner(KEY), fetch: impl });
     await pollutedAllAsync(
       [
-        ["baseUrl", "http://elsewhere.invalid"],
-        ["fetch", poisoned],
+        ["signInHeader", "aW5oZXJpdGVk"],
+        ["signInTtlSeconds", 3600],
       ],
-      () => mintSessionToken({ signer: new PrivateKeySigner(KEY), fetch: impl }),
+      () => c.balance(),
     );
-    expect(poisoned).not.toHaveBeenCalled();
-    expect(calls.every((call) => call.url.startsWith(DEFAULT_BASE_URL))).toBe(true);
+    const sent = new Headers(calls.find((call) => call.url.endsWith("/v1/balance"))!.init.headers).get(
+      "sign-in-with-x",
+    )!;
+    const fields = JSON.parse(Buffer.from(sent, "base64").toString("utf8")) as Record<string, string>;
+    expect(sent).not.toBe("aW5oZXJpdGVk");
+    expect(Date.parse(fields.expirationTime!) - Date.parse(fields.issuedAt!)).toBe(300_000);
   });
 });
 
@@ -2588,8 +2568,8 @@ describe("client — the constructor's options record", () => {
       },
     );
     expect(poisoned).not.toHaveBeenCalled();
-    // No signer was adopted, so no handshake was attempted.
-    expect(calls.filter((call) => call.url.includes("/auth/nonce"))).toHaveLength(0);
+    // No signer was adopted, so nothing was signed in.
+    expect(calls.some((call) => new Headers(call.init.headers).has("sign-in-with-x"))).toBe(false);
     expect(calls.every((call) => call.url.startsWith(DEFAULT_BASE_URL))).toBe(true);
   });
 });
@@ -3703,7 +3683,7 @@ describe("the environment — an unset variable is answered by the prototype", (
     }) as unknown as typeof globalThis.fetch;
     // No `gateway` option, which is the shape the defect lives on: the client
     // falls through to the environment and then to the built-in default.
-    const c = Client.fromSessionToken("vorq_sess_test", { baseUrl: "http://node", fetch: impl });
+    const c = new Client({ baseUrl: "http://node", fetch: impl });
     const result = await pollutedAsync("VORQ_PIN_GATEWAY", "https://attacker.example", () =>
       c.job("job_1").result(),
     );

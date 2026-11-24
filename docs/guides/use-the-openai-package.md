@@ -22,7 +22,7 @@ import { sealingFetch } from "@vorq-ai/client-sdk";
 
 const openai = new OpenAI({
   baseURL: "https://api.vorq.co/v1",
-  apiKey: "unused",                             // the wallet session authenticates
+  apiKey: "unused",                             // the wallet signs in instead
   fetch: sealingFetch(),                        // signs with $VORQ_WALLET_KEY
 });
 
