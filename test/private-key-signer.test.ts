@@ -5,6 +5,7 @@ import {
   ChainContext,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
   orderDomain,
   paymentDomain,
 } from "../src/terms.js";
@@ -157,6 +158,24 @@ describe("the three chain-bound methods", () => {
       });
     expect(await recoverTo(CTX.jobRegistry)).toBe(ADDRESS);
     expect(await recoverTo(CTX.usdc)).not.toBe(ADDRESS);
+  });
+
+  it("signs a sync call as its own owner, under the JobRegistry's domain", async () => {
+    const signer = new PrivateKeySigner(KEY);
+    const call = { provider: 3, cap: 12_500n, expiry: 1_800_259_200n, nonce: `0x${"44".repeat(32)}` as const };
+    const signature = await signer.signSyncCall(call, CTX);
+    const recoverAs = (owner: `0x${string}`, provider: number) =>
+      recoverTypedDataAddress({
+        domain: orderDomain(CTX),
+        types: SYNC_CALL_TYPES,
+        primaryType: "SyncCall",
+        message: { ...call, owner, provider },
+        signature,
+      });
+    expect(await recoverAs(ADDRESS, 3)).toBe(ADDRESS);
+    expect(await recoverAs(ADDRESS, 4)).not.toBe(ADDRESS);
+    expect(await recoverAs(CTX.jobRegistry, 3)).not.toBe(ADDRESS);
+    await expect(signer.signSyncCall({ ...call, nonce: "0x44" }, CTX)).rejects.toThrow(/nonce is 32 bytes/);
   });
 
   it("signs a cancel over the issuedAt it was given, not a fresh clock", async () => {

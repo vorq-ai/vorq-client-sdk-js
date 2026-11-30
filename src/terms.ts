@@ -285,6 +285,97 @@ export const RECEIVE_AUTHORIZATION_TYPES = {
   ],
 } as const;
 
+/**
+ * `SyncCall` — a wallet's consent to one sync call, under the JobRegistry's
+ * domain. Signed by the wallet, or by a session key the wallet named in a
+ * `SyncKey`. The registry debits the wallet only while it has not expired.
+ */
+export const SYNC_CALL_TYPES = {
+  SyncCall: [
+    { name: "owner", type: "address" },
+    { name: "provider", type: "uint32" },
+    { name: "cap", type: "uint128" },
+    { name: "expiry", type: "uint64" },
+    { name: "nonce", type: "bytes32" },
+  ],
+} as const;
+
+/** A `SyncCall`'s members but `owner`, which the signer fills in. */
+export interface SyncCall {
+  /** The provider id the call is sent to, so no other provider can use the header. */
+  provider: number;
+  /** The most the call may debit, fee included, in atomic units. */
+  cap: bigint;
+  /** Unix seconds the consent lasts until. */
+  expiry: bigint;
+  /** 32 random bytes, accepted once. */
+  nonce: Hex;
+}
+
+/** The typed-data message `owner` signs for `call`. */
+export function syncCallMessage(owner: Address, call: SyncCall): SyncCall & { owner: Address } {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(call.nonce)) {
+    throw new ValidationError(`a sync call's nonce is 32 bytes of hex, got ${call.nonce}`, {
+      type: "invalid_request_error",
+    });
+  }
+  checkUint(call.provider, "provider", BigInt(UINT32_MAX));
+  checkUint(call.cap, "cap", UINT128_MAX);
+  checkUint(call.expiry, "expiry", UINT64_MAX);
+  return { owner, provider: call.provider, cap: call.cap, expiry: call.expiry, nonce: call.nonce };
+}
+
+/**
+ * `SyncKey` — a wallet's consent to a session key, under the JobRegistry's
+ * domain: until `expiry`, a `SyncCall` signed by `key` with `owner` the wallet
+ * spends from the wallet's balance. The session's calls carry the same expiry.
+ */
+export const SYNC_KEY_TYPES = {
+  SyncKey: [
+    { name: "owner", type: "address" },
+    { name: "key", type: "address" },
+    { name: "expiry", type: "uint64" },
+  ],
+} as const;
+
+/** A `SyncKey`'s members but `owner`, which the signer fills in. */
+export interface SyncKey {
+  /** The session key's address. */
+  key: Address;
+  /** Unix seconds the session lasts until. */
+  expiry: bigint;
+}
+
+/** The typed-data message `owner` signs for `key`. */
+export function syncKeyMessage(owner: Address, key: SyncKey): SyncKey & { owner: Address } {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(key.key)) {
+    throw new ValidationError(`a sync key is a 20-byte address, got ${key.key}`, {
+      type: "invalid_request_error",
+    });
+  }
+  checkUint(key.expiry, "expiry", UINT64_MAX);
+  return { owner, key: key.key, expiry: key.expiry };
+}
+
+/**
+ * `sync_consent_secs` from `GET /evm/chain`: how long a sync call's signature
+ * lasts. Required: a guessed lifetime the registry does not share is refused
+ * at the door or written off at settlement.
+ */
+export function syncConsentSecs(payload: unknown): number {
+  const value =
+    typeof payload === "object" && payload !== null
+      ? own(payload as Record<string, unknown>, "sync_consent_secs")
+      : undefined;
+  const secs = uint(value, "GET /evm/chain: sync_consent_secs", UINT32_MAX);
+  if (secs === 0) {
+    throw new ValidationError("GET /evm/chain: sync_consent_secs must be positive", {
+      type: "invalid_request_error",
+    });
+  }
+  return secs;
+}
+
 export const UINT32_MAX = 0xff_ff_ff_ff;
 export const UINT128_MAX = 2n ** 128n - 1n;
 
@@ -472,9 +563,11 @@ export class OrderTerms {
  * computes it: `max(1, ceilDiv(rateIn*unitsIn + rateOut*unitsOut, RATE_SCALE))`.
  *
  * Integer arithmetic end to end. The floor of 1 is the contract's own — an
- * order that priced to zero would commit nothing and could be claimed free.
+ * order that priced to zero would commit nothing and could be claimed free. A
+ * sync call's signed spending limit starts from the same number, at the
+ * endpoint's sync ask.
  */
-export function capFor(terms: OrderTerms): bigint {
+export function capFor(terms: Pick<OrderTerms, "rateIn" | "rateOut" | "unitsIn" | "unitsOut">): bigint {
   const scaled = terms.rateIn * BigInt(terms.unitsIn) + terms.rateOut * BigInt(terms.unitsOut);
   const cap = (scaled + RATE_SCALE - 1n) / RATE_SCALE;
   return cap === 0n ? 1n : cap;

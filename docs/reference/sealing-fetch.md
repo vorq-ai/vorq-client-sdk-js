@@ -126,3 +126,91 @@ percent-encoded slash (`/v1/jobs%2Fx`) is one segment and matches nothing.
 | `GET /v1/models` | A model list | Each entry also has a `vorq` block |
 | Cancelling | `responses.cancel(id)` | The same call, signed by the owning wallet; a claimed job cannot be cancelled |
 | Streaming | `stream: true` | Refused |
+
+## `syncFetch`
+
+```ts
+syncFetch(endpoint: SyncEndpoint, options?: SyncFetchOptions): SealingFetch
+```
+
+A `fetch` for `new OpenAI({ fetch })` against a provider's sync endpoint, from
+[`client.syncEndpoint(model)`](./chain-and-market.md#syncendpoint). Nothing is sealed: the
+request goes to the provider as the `openai` package built it, with one signed header. The
+answer streams back unchanged.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `signer` | `Signer` | a `PrivateKeySigner` over `$VORQ_WALLET_KEY` | Signs the payments. Without either, `ValidationError`. |
+| `fetch` | `typeof fetch` | `globalThis.fetch` | Where the requests go out. |
+
+Every request with a body gets a `PAYMENT-SIGNATURE` header carrying a typed
+`SyncCall { owner, provider, cap, expiry, nonce }` under the same domain as orders
+(`"VORQ Jobs"`, version `"2"`, `endpoint.chain.jobRegistry`).
+
+| Member | Value |
+| --- | --- |
+| `owner` | The wallet. |
+| `provider` | `endpoint.providerId`, so no other provider can use the header. |
+| `cap` | The most the call may debit, fee included: the endpoint's lock for this body, priced at `rateIn` per input unit (the body's bytes as sent, plus the shared table's per-image units) and `rateOut` per output unit (`max_tokens`, else `max_completion_tokens`, else 4096), plus `feeBps`. |
+| `expiry` | A key wallet: now plus `endpoint.consentSecs` (72 hours) less 120 s, so a clock up to 180 s off either way is accepted. A session: the session's expiry. Unix seconds. |
+| `nonce` | 32 random bytes, fresh per request; the coordinator accepts it once. |
+
+The header is standard base64 of compact JSON, an x402 v2 payment under the scheme
+`vorq-balance`:
+
+```json
+{"x402Version":2,
+ "accepted":{"scheme":"vorq-balance","network":"eip155:8453","amount":"<cap, atomic>",
+   "asset":"<USDC>","payTo":"<JobRegistry>","maxTimeoutSeconds":300,
+   "extra":{"name":"VORQ Jobs","version":"2","provider":1,"consentSecs":259200}},
+ "payload":{"owner":"0x…","expiry":1800259200,"nonce":"0x…","signature":"0x…","keySignature":"0x…"}}
+```
+
+`amount` is the cap in atomic units, as x402 defines it. `keySignature` is present only for a
+session call. The signature must recover to a key: sync calls need a key wallet or a browser
+wallet that is one. A smart account cannot make sync calls (the coordinator refuses its
+signature); it can still deposit, run jobs and withdraw.
+
+**A key wallet signs each call** with `signSyncCall`. The signature is valid for 72 hours and
+lets the settlement batch debit the wallet during that time.
+
+A request with no body (`GET /v1/models`) goes unsigned. A body that is not a JSON object, or a
+`max_tokens` that is not a positive integer, throws `ValidationError` and nothing is signed or
+sent; the `openai` package retries it as a connection error and then reports an
+`APIConnectionError` with it as `cause`.
+
+### The browser session
+
+A signer with `signSyncKey` (`BrowserWalletSigner`) gets a session instead of a prompt per call.
+
+- **One prompt.** The wallet signs `SyncKey { owner, key, expiry }` for a fresh throwaway key,
+  `expiry` = now plus `endpoint.consentSecs` less 120 s. Concurrent requests share the one prompt,
+  across every `syncFetch` in the page. A failed prompt (rejected, or answered with a signature
+  that is not 65 bytes with `v` 27/28, which throws `ValidationError` and stores nothing) is
+  answered again for 30 s without a new prompt.
+- **Stored in `localStorage`** under
+  `vorq.sync-key.<chainId>.<registry address, lower case>.<wallet address, lower case>` as
+  `{"key":"0x<private key>","expiry":<unix seconds>,"keySignature":"0x…"}`. Without
+  `localStorage`, a call throws `ValidationError`.
+- **Each call** is a `SyncCall` with `owner` the wallet and `expiry` the session's, signed by the
+  stored key; the header adds the wallet's `keySignature`.
+- **Renewed** with one new prompt when less than half its life plus ten minutes is left (the
+  coordinator refuses a session with less than half left), when it has more than
+  `endpoint.consentSecs` left (made under a fast clock), or when the stored entry is malformed: a
+  key that is not a valid private key, or a `keySignature` that is not 65 bytes with `v` 27/28.
+  It is checked on every request, so it renews mid-page.
+- **What the stored key can do:** sign sync calls that spend the wallet's balance, until it
+  expires. Nothing else.
+- **To end it**, remove the storage entry: `localStorage.removeItem(key)`. A signature already
+  sent stays valid until its expiry.
+
+A `402` whose body names a `topup_url` throws [`TopUpRequired`](./errors.md#topuprequired).
+Every other answer is returned as it came, other `402`s included (`payment_required`,
+`invalid_payment`), which the `openai` package raises as `APIError`.
+
+The `openai` package retries an error its `fetch` throws, so `TopUpRequired` and a rejected
+wallet prompt arrive after its retries; set `maxRetries: 0` to have them at once.
+
+A `syncFetch` holds the endpoint's rates and the protocol fee from when `syncEndpoint` answered.
+If either rises, calls are answered `402` `invalid_payment` ("below this call's lock") until the
+app calls `syncEndpoint` again and builds a new `syncFetch`.

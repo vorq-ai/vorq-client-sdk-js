@@ -26,6 +26,8 @@ you hold. The coordinator sees routing terms and ciphertext, never a prompt or a
 - Durable jobs: persist the id, re-attach later with `client.job(id)`.
 - Sealed batches (`client.batches`).
 - `sealingFetch`: use the stock `openai` package's Responses API over the sealed flow.
+- `client.syncEndpoint(model)` + `syncFetch`: stream `chat.completions` from a provider's
+  sync endpoint with the stock `openai` package, signed by the wallet.
 - ESM-only, TypeScript types included; one implementation for Node ≥ 22 and modern browsers.
 
 ## Installation
@@ -57,6 +59,24 @@ console.log(handle.id); // persist this before waiting
 
 const result = await handle.result();
 if (result instanceof TextResult) console.log(result.text, result.cost);
+```
+
+Sync calls go to the provider's endpoint directly and stream, charged from the same balance:
+
+```ts
+import OpenAI from "openai";
+import { Client, PrivateKeySigner, syncFetch } from "@vorq-ai/client-sdk";
+
+const signer = new PrivateKeySigner(); // $VORQ_WALLET_KEY
+const sync = await new Client({ signer }).syncEndpoint("moonshotai/kimi-k3.1-pro:mxfp4");
+const openai = new OpenAI({ baseURL: `${sync.url}/v1`, apiKey: "unused", fetch: syncFetch(sync, { signer }) });
+
+const stream = await openai.chat.completions.create({
+  model: sync.model,
+  messages: [{ role: "user", content: "Hello" }],
+  stream: true,
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.content ?? "");
 ```
 
 Use a dedicated wallet funded with your inference budget, never a main wallet's key.

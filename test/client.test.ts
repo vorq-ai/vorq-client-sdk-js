@@ -523,16 +523,19 @@ describe("the reads", () => {
   it("reads a provider record and an allowlist", async () => {
     const { client: c } = client({
       "GET /evm/providers/7": () =>
-        json({ provider_id: 7, operator: ADDRESS, name: "Acme", box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
+        json({ provider_id: 7, operator: ADDRESS, name: "Acme", endpoint: "https://acme.vorq.co", box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
       "GET /evm/providers/8": () =>
-        json({ provider_id: 8, operator: ADDRESS, name: null, box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
+        json({ provider_id: 8, operator: ADDRESS, name: null, endpoint: null, box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
       "GET /evm/providers/9": () =>
-        json({ provider_id: 9, operator: ADDRESS, name: 9, box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
+        json({ provider_id: 9, operator: ADDRESS, name: 9, endpoint: null, box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
+      "GET /evm/providers/10": () =>
+        json({ provider_id: 10, operator: ADDRESS, name: null, endpoint: 10, box_key: `0x${"ab".repeat(32)}`, listed: true, as_of_block: 900 }),
       "GET /evm/allowlist": () =>
         json({ entries: [{ key: `0x${"cd".repeat(32)}`, status: 1, entry: {} }], as_of_block: 900 }),
     });
-    expect(await c.providers(7)).toMatchObject({ providerId: 7, name: "Acme" });
-    expect((await c.providers(8)).name).toBeNull();
+    expect(await c.providers(7)).toMatchObject({ providerId: 7, name: "Acme", endpoint: "https://acme.vorq.co" });
+    expect(await c.providers(8)).toMatchObject({ name: null, endpoint: null });
+    await expect(c.providers(10)).rejects.toThrow(/GET \/evm\/providers\/10: endpoint is not a string or null/);
     await expect(c.providers(9)).rejects.toThrow(/GET \/evm\/providers\/9: name is not a string or null/);
     expect((await c.allowlist()).entries).toHaveLength(1);
   });

@@ -9,12 +9,17 @@ import {
   OrderTerms,
   RATE_SCALE,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
+  SYNC_KEY_TYPES,
   capFor,
   orderDomain,
   parseCeiling,
   parseRate,
   paymentDomain,
   registryDomain,
+  syncCallMessage,
+  syncConsentSecs,
+  syncKeyMessage,
 } from "../src/terms.js";
 
 const WIRE = {
@@ -178,6 +183,14 @@ describe("the signed types, against the contract-generated vectors", () => {
     expect(CANCEL_TYPES.Cancel).toEqual(structsOf("cancel").Cancel);
   });
 
+  it("SyncCall is owner, provider, cap, expiry, nonce", () => {
+    expect(SYNC_CALL_TYPES).toEqual(structsOf("sync-call"));
+  });
+
+  it("SyncKey is owner, key, expiry", () => {
+    expect(SYNC_KEY_TYPES).toEqual(structsOf("sync-key"));
+  });
+
   it("ReceiveWithAuthorization is the token's own six members, in its order", () => {
     // Whole-map, not per-struct: a second struct, or a missing one, has to fail too.
     expect(RECEIVE_AUTHORIZATION_TYPES).toEqual(structsOf("payment-authorization"));
@@ -265,5 +278,51 @@ describe("OrderTerms", () => {
     expect(() => parseRate("-1", "rate_in", 6)).toThrow(ValidationError);
     // Past uint128 once shifted.
     expect(() => parseRate((2n ** 128n).toString(), "rate_in", 0)).toThrow(ValidationError);
+  });
+});
+
+describe("SyncCall", () => {
+  const owner = `0x${"ab".repeat(20)}` as const;
+  const call = { provider: 1, cap: 12_500n, expiry: 1_800_259_200n, nonce: `0x${"0c".repeat(32)}` as const };
+
+  it("signs the owner and the four members, in the table's order", () => {
+    const m = syncCallMessage(owner, call);
+    expect(Object.keys(m)).toEqual(SYNC_CALL_TYPES.SyncCall.map((member) => member.name));
+    expect(m).toEqual({ owner, ...call });
+  });
+
+  it.each([
+    ["a short nonce", { nonce: "0x01" }, /nonce is 32 bytes/],
+    ["a provider past uint32", { provider: 2 ** 32 }, /provider must be in/],
+    ["a negative cap", { cap: -1n }, /cap must be in/],
+    ["an expiry past uint64", { expiry: 2n ** 64n }, /expiry must be in/],
+  ] as const)("refuses %s", (_name, over, message) => {
+    expect(() => syncCallMessage(owner, { ...call, ...over } as typeof call)).toThrow(message);
+  });
+
+  it("reads sync_consent_secs, and refuses it missing, zero or not an integer", () => {
+    expect(syncConsentSecs({ sync_consent_secs: 259200 })).toBe(259200);
+    for (const body of [{}, { sync_consent_secs: 0 }, { sync_consent_secs: "259200" }, { sync_consent_secs: 1.5 }]) {
+      expect(() => syncConsentSecs(body)).toThrow(ValidationError);
+    }
+    expect(() => syncConsentSecs(Object.create({ sync_consent_secs: 259200 }))).toThrow(/sync_consent_secs/);
+  });
+});
+
+describe("SyncKey", () => {
+  const owner = `0x${"ab".repeat(20)}` as const;
+  const key = { key: `0x${"cd".repeat(20)}` as const, expiry: 1_800_259_200n };
+
+  it("signs the owner, the key and the expiry, in the table's order", () => {
+    const m = syncKeyMessage(owner, key);
+    expect(Object.keys(m)).toEqual(SYNC_KEY_TYPES.SyncKey.map((member) => member.name));
+    expect(m).toEqual({ owner, ...key });
+  });
+
+  it.each([
+    ["a short key", { key: "0x01" }, /20-byte address/],
+    ["an expiry past uint64", { expiry: 2n ** 64n }, /expiry must be in/],
+  ] as const)("refuses %s", (_name, over, message) => {
+    expect(() => syncKeyMessage(owner, { ...key, ...over } as typeof key)).toThrow(message);
   });
 });

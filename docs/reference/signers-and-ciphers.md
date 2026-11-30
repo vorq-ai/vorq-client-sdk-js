@@ -10,12 +10,26 @@ interface Signer {
   readonly address: Address;
   signOrderV2(terms: OrderTerms, ctx: ChainContext): Promise<Hex>;
   signCancel(jobId: Hex, issuedAt: bigint, ctx: ChainContext): Promise<Hex>;
+  signSyncCall(call: SyncCall, ctx: ChainContext): Promise<Hex>;
+  signSyncKey?(key: SyncKey, ctx: ChainContext): Promise<Hex>;
   signDepositAuthorization(
     amount: bigint, nonce: Hex, validBefore: bigint, ctx: ChainContext,
   ): Promise<Hex>;
   signMessage(message: string): Promise<Hex>;
   derivesResultKey(): Promise<boolean>;
   signInOrigin?(): string;
+}
+
+interface SyncCall {
+  provider: number;   // the provider id the call goes to
+  cap: bigint;        // the most it may debit, fee included, atomic units
+  expiry: bigint;     // unix seconds
+  nonce: Hex;         // 32 bytes
+}
+
+interface SyncKey {
+  key: Address;       // the session key's address
+  expiry: bigint;     // unix seconds
 }
 
 interface Cipher {
@@ -33,6 +47,8 @@ synchronous.
 | --- | --- |
 | `signOrderV2` | `Order { owner, c, modelId, slaSecs, rateIn, rateOut, unitsIn, unitsOut, designated, expiresAt }` under `"VORQ Jobs"`, version `"2"`, verifying contract `ctx.jobRegistry`. `owner` is the signer's own address. |
 | `signCancel` | `Cancel { jobId, issuedAt }` under the same domain as orders. |
+| `signSyncCall` | `SyncCall { owner, provider, cap, expiry, nonce }` under the same domain as orders, `owner` the signer's own address: a key wallet's consent to one [sync call](./sealing-fetch.md#syncfetch). |
+| `signSyncKey` | Optional. `SyncKey { owner, key, expiry }` under the same domain as orders, `owner` the signer's own address: consent for a session key to sign sync calls until `expiry`. A signer that has it gets a [session](./sealing-fetch.md#the-browser-session) from `syncFetch`. `BrowserWalletSigner` has it. |
 | `signDepositAuthorization` | A deposit: EIP-3009 `ReceiveWithAuthorization` under the payment token's own domain (`ctx.tokenDomain`, `ctx.usdc`): `from` the wallet, `to` `ctx.jobRegistry`, `value` the amount in atomic units, `validAfter` 0, `validBefore` and `nonce` as given. The client passes a random 32-byte nonce and a deadline one hour out. |
 | `signMessage` | An EIP-191 `personal_sign` message: the [sign-in header](./client.md#the-sign-in-header)'s EIP-4361 text, and `deriveResultCipher`'s message. |
 
@@ -42,7 +58,9 @@ synchronous.
 | `signInOrigin()` | Optional. The origin a sign-in names, for a signer in a page. Absent, the client signs in to its `baseUrl`. |
 
 Owner signatures (orders, cancels, deposits) may be any length: a contract wallet's
-is checked on chain with ERC-1271.
+is checked on chain with ERC-1271. `SyncCall` and `SyncKey` are checked by recovery only: sync
+calls need a key wallet, or a browser wallet that is one. A smart account cannot make sync calls;
+it can still deposit, run jobs and withdraw.
 
 Implement `Signer` yourself only to keep the key elsewhere (a KMS, an HSM, a remote signer). Use a
 **dedicated wallet funded with your inference budget, never a main wallet's key**.
@@ -79,6 +97,9 @@ An `AccountSigner` never derives a result key (`derivesResultKey()` is `false`),
 needs `resultKey` or `cipher`. A smart account can sign in before it is deployed, but deposits
 and orders need its code on chain.
 
+An `AccountSigner` has no sync session: over a wallet-backed account that prompts per signature,
+every `syncFetch` call prompts. In a page, use `BrowserWalletSigner`.
+
 ## `BrowserWalletSigner`
 
 For browsers, over EIP-6963 discovery and EIP-1193 providers.
@@ -102,6 +123,9 @@ signer.info      // { uuid, name, icon, rdns } as announced by the wallet
   errors propagate as thrown. An answer that is not a hex signature raises `VorqError`.
 - `signInOrigin()` is the page's `window.location.origin`: the sign-in names the page, so the
   wallet shows no domain warning. A realm with no page raises `VorqError`.
+- `signSyncKey()` is the one prompt of a `syncFetch` session. The session key it approves is
+  kept in `localStorage` and signs each sync call; see
+  [the session](./sealing-fetch.md#the-browser-session).
 - `derivesResultKey()` reads `eth_getCode` through the wallet: no code, or an EIP-7702
   delegation (`0xef0100` + 20 bytes), answers `true`; any other code (a contract wallet) answers
   `false`, and its client needs `resultKey`. A smart wallet not yet deployed has no code; it is

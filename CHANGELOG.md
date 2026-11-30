@@ -16,6 +16,37 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
+## [0.4.1] — Unreleased
+
+### Added
+
+- The sync tier: a provider's own OpenAI-compatible endpoint, called directly and paid from the
+  prepaid balance. `client.syncEndpoint(model)` answers the cheapest provider listing a sync ask
+  for the model with an endpoint (`SyncEndpoint`: `url`, `providerId`, `model`, `modelId`,
+  `rateIn`, `rateInCached`, `rateOut`, `chain`, `consentSecs`), or raises `ValidationError`
+  (`no_sync_ask`). `{ provider }` takes only that provider's ask, and `{ maxRateIn, maxRateOut }`
+  pass over asks above them (`SyncEndpointOptions`). `consentSecs` is `GET /evm/chain`'s
+  `sync_consent_secs`; without it, `ValidationError`.
+- `syncFetch(endpoint, { signer })`: a `fetch` for the stock `openai` package. Each request with
+  a body carries a typed `SyncCall` (`owner`, `provider`, `cap`, `expiry`, `nonce`) in the x402
+  v2 `PAYMENT-SIGNATURE` header, a payment under the scheme `vorq-balance` whose `amount` is the
+  cap: the most that call may debit, fee included. A key wallet signs each call; its signature is
+  valid for 72 hours, during which the settlement batch may debit the wallet. A browser wallet
+  signs one `SyncKey` per session (one prompt) for a throwaway key kept in `localStorage`, which
+  signs each call; the session is renewed when less than half its life plus ten minutes is
+  left. Either way the wallet can spend its whole balance. Sync calls need a key wallet or a
+  browser wallet that is one: a smart account cannot make sync calls (it can still deposit, run
+  jobs and withdraw). A `402` naming a top-up URL raises `TopUpRequired` (`owner`, `available`,
+  `lock`, `topupUrl`); any other answer, other `402`s included, is returned as it came.
+- `Signer.signSyncCall(call, ctx)` on every signer, the optional `Signer.signSyncKey(key, ctx)`
+  (on `BrowserWalletSigner`), and the `SyncCall` and `SyncKey` types.
+- The `sync` tier alias (window `0`). `Ask` gains `tier`; `ProviderRecord` gains `endpoint`.
+
+### Changed
+
+- `submit` and `sealLine` refuse a zero-length window (`"sync"`, `"0s"`) with
+  `ValidationError` before anything is sent: sync is not a job tier.
+
 ## [0.4.0] — Unreleased
 
 ### Changed

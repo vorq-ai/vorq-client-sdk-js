@@ -14,10 +14,16 @@ import {
   CANCEL_TYPES,
   ORDER_TYPES,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
+  SYNC_KEY_TYPES,
   orderDomain,
   paymentDomain,
+  syncCallMessage,
+  syncKeyMessage,
   type ChainContext,
   type OrderTerms,
+  type SyncCall,
+  type SyncKey,
 } from "../terms.js";
 import { own } from "../own.js";
 import { asSignature } from "./signature.js";
@@ -288,7 +294,7 @@ export class BrowserWalletSigner implements Signer {
     return /^0x0*$/.test(code) || /^0xef0100[0-9a-f]{40}$/i.test(code);
   }
 
-  // The three chain-bound methods. The same typed data `PrivateKeySigner`
+  // The chain-bound methods. The same typed data `PrivateKeySigner`
   // builds, routed through `signTyped` so the 4001 mapping and the
   // signature-shape guard apply to these prompts too. Each takes its
   // `ChainContext` explicitly: the two VORQ domains differ in exactly one
@@ -303,6 +309,20 @@ export class BrowserWalletSigner implements Signer {
 
   async signCancel(jobId: Hex, issuedAt: bigint, ctx: ChainContext): Promise<Hex> {
     return this.signTyped({ ...orderDomain(ctx) }, CANCEL_TYPES, "Cancel", { jobId, issuedAt });
+  }
+
+  /** `syncFetch` never asks a browser wallet for one: its session key signs each call. */
+  async signSyncCall(call: SyncCall, ctx: ChainContext): Promise<Hex> {
+    return this.signTyped({ ...orderDomain(ctx) }, SYNC_CALL_TYPES, "SyncCall", {
+      ...syncCallMessage(this.address, call),
+    });
+  }
+
+  /** The one prompt that starts a `syncFetch` session. */
+  async signSyncKey(key: SyncKey, ctx: ChainContext): Promise<Hex> {
+    return this.signTyped({ ...orderDomain(ctx) }, SYNC_KEY_TYPES, "SyncKey", {
+      ...syncKeyMessage(this.address, key),
+    });
   }
 
   /**

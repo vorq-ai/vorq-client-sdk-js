@@ -31,6 +31,7 @@ VorqError                  # base; .type, .code, .statusCode, .requestId
 ├── JobFailed              # a job ended failed or cancelled; .errorType, .jobId
 ├── BatchFailed            # a batch's input file was refused; .batchId
 ├── InsufficientBalance    # autoDeposit is off and the balance is short; .balance, .required, .shortfall
+├── TopUpRequired          # a sync endpoint's 402: the balance does not cover the call; .topupUrl, .available, .lock
 ├── ContainerError         # a malformed sealed container; .fault
 ├── DerivedKeyMismatch     # a wallet derived a different result key for the same address
 ├── NoWalletError          # the wallet exposed no account
@@ -120,6 +121,25 @@ try {
   } else throw error;
 }
 ```
+
+## `TopUpRequired`
+
+Thrown by [`syncFetch`](./sealing-fetch.md#syncfetch) when a provider's sync endpoint
+answers `402` because the wallet's available balance does not cover the call's lock. Nothing
+was charged, and nothing is paid by the SDK. `.type` and `.code` are `"insufficient_funds"`,
+`.statusCode` is `402`.
+
+| Member | Meaning |
+| --- | --- |
+| `owner` | The wallet. |
+| `available` | Its available balance, in USD. |
+| `lock` | What the call locks, in USD. |
+| `topupUrl` | The coordinator's x402 top-up door for this wallet; an `exact` payment there credits the balance. |
+
+The `openai` package retries an error thrown by its `fetch` (two retries by default), then
+reports it as `APIConnectionError`, with the `TopUpRequired` as `cause`; a rejected wallet prompt
+in `syncFetch` arrives the same way. Set `maxRetries: 0` on the `openai` client to have it at
+once instead of after its retries.
 
 ## Plain `Error`
 

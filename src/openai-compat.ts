@@ -35,13 +35,30 @@
  * async throughout. Every divergence from it is deliberate and carries its
  * plan number at the site that diverges: D7-D11, and D13-D21 below.
  */
-import { Client, type ClientOptions, type SubmitArgs } from "./client.js";
+import { getAddress, type Address, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { Client, type ClientOptions, type SubmitArgs, type SyncEndpoint } from "./client.js";
 import { wallNow } from "./clock.js";
-import { JobFailed, TransportError, ValidationError, VorqError } from "./errors.js";
+import { toBase64, toHex } from "./crypto/bytes.js";
+import { JobFailed, TopUpRequired, TransportError, ValidationError, VorqError } from "./errors.js";
 import { endCause } from "./jobs.js";
+import { TEXT_IMAGE_UNITS, textImageCount } from "./media.js";
+import { MEDIA_UNITS } from "./media-units.js";
+import { parseUsd } from "./money.js";
 import { own } from "./own.js";
 import { EmbeddingResult, MediaResult, TextResult } from "./results.js";
 import type { Signer, Cipher } from "./signer/types.js";
+import { envWalletSigner } from "./signer/private-key.js";
+import { ecrecoverForm } from "./signer/signature.js";
+import {
+  ORDER_DOMAIN_NAME,
+  ORDER_DOMAIN_VERSION,
+  SYNC_CALL_TYPES,
+  capFor,
+  orderDomain,
+  syncCallMessage,
+  type SyncCall,
+} from "./terms.js";
 import type { Verifier } from "./verify.js";
 
 const STATUSES = new Set(["queued", "in_progress", "completed", "failed", "cancelled"]);
@@ -882,4 +899,333 @@ export function sealingFetch(options: SealingFetchOptions = {}): SealingFetch {
       ),
     );
   };
+}
+
+// ---------------------------------------------------------------------------
+// The sync tier: a provider's own endpoint, a signed payment per request
+// ---------------------------------------------------------------------------
+
+export interface SyncFetchOptions {
+  /** Signs the payments. Default: a signer over `$VORQ_WALLET_KEY`, as `Client` builds it. */
+  signer?: Signer;
+  /** The `fetch` the requests go out on. Default `globalThis.fetch`. */
+  fetch?: typeof globalThis.fetch;
+}
+
+/** The x402 v2 header a sync call's signed payment rides in. */
+export const PAYMENT_HEADER = "PAYMENT-SIGNATURE";
+
+/** A session is renewed when less than half the consent lifetime plus this margin is left. */
+export const SESSION_RENEW_MARGIN_SECS = 600;
+
+/** Signed expiries sit this far under `now + consentSecs`: tolerates a clock up to 180 s off either way. */
+export const SYNC_EXPIRY_SKEW_SECS = 120;
+
+/** A failed session creation is answered again, with no new prompt, for this long. */
+export const SESSION_FAILURE_HOLD_SECS = 30;
+
+/** The output-ceiling keys the endpoint reads, in the order it reads them. */
+const SYNC_CEILING_KEYS = ["max_tokens", "max_completion_tokens"] as const;
+
+/**
+ * The most one call can debit, fee included: what the endpoint's hold locks
+ * for it. The units are the ones the endpoint holds: `units_in` is the body's
+ * bytes as sent plus `TEXT_IMAGE_UNITS` per image part, `units_out` is
+ * `max_tokens`, else `max_completion_tokens`, else the shared table's default.
+ * The lock is `capFor` at the sync ask plus the protocol fee on it, floored.
+ */
+function callCap(endpoint: SyncEndpoint, body: Uint8Array): bigint {
+  let call: unknown;
+  try {
+    call = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+  } catch {
+    throw new ValidationError("a sync call's body must be JSON: its spending limit is priced from it", {
+      type: "invalid_request_error",
+    });
+  }
+  if (!isRecord(call)) {
+    throw new ValidationError("a sync call's body must be a JSON object", { type: "invalid_request_error" });
+  }
+  const ceilings = SYNC_CEILING_KEYS.map((key) => {
+    const value = own(call, key);
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+      throw new ValidationError(`'${key}' must be a positive integer`, { type: "invalid_request_error" });
+    }
+    return value;
+  });
+  const cap = capFor({
+    rateIn: parseUsd(endpoint.rateIn, endpoint.chain.decimals),
+    rateOut: parseUsd(endpoint.rateOut, endpoint.chain.decimals),
+    unitsIn: body.length + TEXT_IMAGE_UNITS * textImageCount(call),
+    unitsOut: ceilings.find((value) => value !== undefined) ?? MEDIA_UNITS.defaults.units_out,
+  });
+  return cap + (cap * BigInt(endpoint.chain.feeBps)) / 10000n;
+}
+
+/**
+ * The bytes a request sends. A body that is not already a string or bytes is
+ * read through a `Response`, as `sealingFetch` reads one, and the bytes read are
+ * what goes out.
+ */
+async function bodyBytes(input: string | URL | Request, init?: RequestInit): Promise<Uint8Array<ArrayBuffer>> {
+  const body = init === undefined || init === null ? undefined : own(init as Record<string, unknown>, "body");
+  if (body === undefined || body === null) {
+    return input instanceof Request ? new Uint8Array(await input.clone().arrayBuffer()) : new Uint8Array();
+  }
+  if (typeof body === "string") return new TextEncoder().encode(body);
+  return new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+}
+
+/**
+ * The `PAYMENT-SIGNATURE` value: standard base64 of compact JSON, an x402 v2
+ * payment under the scheme `vorq-balance`. `amount` is the call's cap in atomic
+ * units, as x402 defines it. `keySignature` is present only for a session call.
+ */
+function paymentSignature(
+  endpoint: SyncEndpoint,
+  owner: Address,
+  call: SyncCall,
+  signature: Hex,
+  keySignature?: Hex,
+): string {
+  const { chain } = endpoint;
+  const payment = {
+    x402Version: 2,
+    accepted: {
+      scheme: "vorq-balance",
+      network: `eip155:${chain.chainId}`,
+      amount: call.cap.toString(),
+      asset: getAddress(chain.usdc),
+      payTo: getAddress(chain.jobRegistry),
+      maxTimeoutSeconds: 300,
+      extra: {
+        name: ORDER_DOMAIN_NAME,
+        version: ORDER_DOMAIN_VERSION,
+        provider: call.provider,
+        consentSecs: endpoint.consentSecs,
+      },
+    },
+    payload: {
+      owner: getAddress(owner),
+      expiry: Number(call.expiry),
+      nonce: call.nonce.toLowerCase(),
+      signature,
+      ...(keySignature === undefined ? {} : { keySignature }),
+    },
+  };
+  return toBase64(new TextEncoder().encode(JSON.stringify(payment)));
+}
+
+/** A browser wallet's sync session: a throwaway key the wallet signed a `SyncKey` for. */
+interface SyncSession {
+  key: Hex;
+  expiry: bigint;
+  keySignature: Hex;
+}
+
+/** The `localStorage` key a session is kept under: one per chain, registry and wallet. */
+export function syncSessionKey(endpoint: SyncEndpoint, owner: Address): string {
+  const { chain } = endpoint;
+  return `vorq.sync-key.${chain.chainId}.${chain.jobRegistry.toLowerCase()}.${owner.toLowerCase()}`;
+}
+
+/** A 65-byte signature with `v` 27/28: the only `keySignature` the coordinator takes. */
+const KEY_SIGNATURE = /^0x[0-9a-f]{128}1[bc]$/i;
+
+/** Session creations in flight per storage key, shared by every `syncFetch`; a failed one is held. */
+const creations = new Map<string, { session: Promise<SyncSession>; failedAt?: number }>();
+
+/** A stored session, or `null` for a missing or malformed one. */
+function storedSession(raw: string | null): SyncSession | null {
+  if (raw === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  const key = own(value, "key");
+  const expiry = own(value, "expiry");
+  const keySignature = own(value, "keySignature");
+  if (typeof key !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(key)) return null;
+  if (typeof expiry !== "number" || !Number.isSafeInteger(expiry) || expiry < 0) return null;
+  if (typeof keySignature !== "string" || !KEY_SIGNATURE.test(keySignature)) return null;
+  try {
+    privateKeyToAccount(key as Hex);
+  } catch {
+    return null; // zero, or not under the curve order
+  }
+  return { key: key as Hex, expiry: BigInt(expiry), keySignature: keySignature as Hex };
+}
+
+/**
+ * A `fetch` for `new OpenAI({ fetch })` against a provider's sync endpoint.
+ *
+ * Every request with a body carries a signed `SyncCall` in `PAYMENT-SIGNATURE`:
+ * the endpoint's provider id, the most that call may debit (`callCap`) and a
+ * fresh nonce. A request with no body (`GET /v1/models`) goes unsigned. A body
+ * that is not a JSON object throws `ValidationError` before anything is sent.
+ *
+ * A key signer signs each call itself, expiring `endpoint.consentSecs` minus
+ * `SYNC_EXPIRY_SKEW_SECS` from now. A signer with `signSyncKey`
+ * (`BrowserWalletSigner`) gets a session: the wallet signs one `SyncKey` for a
+ * throwaway key kept in `localStorage`, and that key signs each call until the
+ * session expires. Concurrent requests share one prompt, across `syncFetch`
+ * instances; a failed prompt is answered again for `SESSION_FAILURE_HOLD_SECS`
+ * without a new one. A session with less than half its life plus ten minutes
+ * left, or more than `consentSecs`, is replaced. Either way the signature must
+ * recover to a key: a smart account's is refused by the coordinator.
+ *
+ * The rates and fee are the endpoint's when `syncEndpoint` answered; after
+ * either rises, calls are refused `402` `invalid_payment` until the endpoint is
+ * looked up again and a new `syncFetch` built.
+ *
+ *     const sync = await client.syncEndpoint("model-name");
+ *     const openai = new OpenAI({
+ *       baseURL: `${sync.url}/v1`,
+ *       apiKey: "unused",
+ *       fetch: syncFetch(sync, { signer }),
+ *     });
+ *
+ * A `402` naming a top-up URL throws `TopUpRequired`, which the `openai`
+ * package retries and then reports as an `APIConnectionError` with it as
+ * `cause` (`maxRetries: 0` reports it at once). Every other
+ * answer, other `402`s included, is returned as it came.
+ */
+export function syncFetch(endpoint: SyncEndpoint, options: SyncFetchOptions = {}): SealingFetch {
+  const opts = options as Record<string, unknown>;
+  const signer: Signer | null = (own(opts, "signer") as Signer | undefined) ?? envWalletSigner();
+  if (signer === null) {
+    throw new ValidationError("syncFetch signs every call: pass signer, or set $VORQ_WALLET_KEY", {
+      type: "invalid_request_error",
+    });
+  }
+  const inner = (own(opts, "fetch") as typeof globalThis.fetch | undefined) ?? globalThis.fetch.bind(globalThis);
+  const { chain, consentSecs } = endpoint;
+  const domain = orderDomain(chain);
+
+  const signSyncKey = signer.signSyncKey?.bind(signer);
+
+  const storage = (): Storage => {
+    const store = (globalThis as { localStorage?: Storage | null }).localStorage;
+    if (store === undefined || store === null) {
+      throw new ValidationError("a browser wallet's sync session is kept in localStorage, and this realm has none", {
+        type: "invalid_request_error",
+      });
+    }
+    return store;
+  };
+  const storageKey = syncSessionKey(endpoint, signer.address);
+  const session = (sign: NonNullable<typeof signSyncKey>): Promise<SyncSession> => {
+    const store = storage();
+    const now = wallNow();
+    const stored = storedSession(store.getItem(storageKey));
+    if (stored !== null) {
+      const left = Number(stored.expiry) - now;
+      // More than `consentSecs` left: made under a fast clock, refused until it ages.
+      if (left >= consentSecs / 2 + SESSION_RENEW_MARGIN_SECS && left <= consentSecs) return Promise.resolve(stored);
+    }
+    const held = creations.get(storageKey);
+    if (held !== undefined && (held.failedAt === undefined || now - held.failedAt < SESSION_FAILURE_HOLD_SECS)) {
+      return held.session;
+    }
+    const entry: { session: Promise<SyncSession>; failedAt?: number } = {
+      session: (async () => {
+        const key = generatePrivateKey();
+        const expiry = BigInt(Math.floor(wallNow()) + consentSecs - SYNC_EXPIRY_SKEW_SECS);
+        const keySignature = ecrecoverForm(await sign({ key: privateKeyToAccount(key).address, expiry }, chain));
+        if (!KEY_SIGNATURE.test(keySignature)) {
+          throw new ValidationError(
+            `the wallet signed the SyncKey as a ${(keySignature.length - 2) / 2}-byte signature ending ` +
+              `0x${keySignature.slice(-2)}, a form sync calls do not support: they take 65 bytes with v 27/28`,
+            { type: "invalid_wallet_response" },
+          );
+        }
+        store.setItem(storageKey, JSON.stringify({ key, expiry: Number(expiry), keySignature }));
+        return { key, expiry, keySignature };
+      })(),
+    };
+    creations.set(storageKey, entry);
+    entry.session.then(
+      () => {
+        if (creations.get(storageKey) === entry) creations.delete(storageKey);
+      },
+      () => {
+        entry.failedAt = wallNow();
+      },
+    );
+    return entry.session;
+  };
+
+  /** The `PAYMENT-SIGNATURE` value for one call: the wallet's own signature, or its session's. */
+  const payment = async (cap: bigint): Promise<string> => {
+    const nonce: Hex = `0x${toHex(crypto.getRandomValues(new Uint8Array(32)))}`;
+    if (signSyncKey === undefined) {
+      const expiry = BigInt(Math.floor(wallNow()) + consentSecs - SYNC_EXPIRY_SKEW_SECS);
+      const call: SyncCall = { provider: endpoint.providerId, cap, expiry, nonce };
+      return paymentSignature(endpoint, signer.address, call, ecrecoverForm(await signer.signSyncCall(call, chain)));
+    }
+    const held = await session(signSyncKey);
+    const call: SyncCall = { provider: endpoint.providerId, cap, expiry: held.expiry, nonce };
+    const signature = await privateKeyToAccount(held.key).signTypedData({
+      domain,
+      types: SYNC_CALL_TYPES,
+      primaryType: "SyncCall",
+      message: syncCallMessage(signer.address, call),
+    });
+    return paymentSignature(endpoint, signer.address, call, ecrecoverForm(signature), held.keySignature);
+  };
+
+  const send = async (input: string | URL | Request, init: RequestInit): Promise<Response> => {
+    const response = await inner(input, init);
+    if (response.status === 402) {
+      const short = await topUpOf(response.clone());
+      if (short !== null) throw short;
+    }
+    return response;
+  };
+
+  return async (input, init) => {
+    const body = await bodyBytes(input, init);
+    if (body.length === 0) return send(input, { ...init });
+    const value = await payment(callCap(endpoint, body));
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set(PAYMENT_HEADER, value);
+    return send(input, { ...init, headers, body });
+  };
+}
+
+/** The balance-short `402` as `TopUpRequired`, or `null` for any other `402`. */
+async function topUpOf(response: Response): Promise<TopUpRequired | null> {
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return null;
+  }
+  if (!isRecord(body) || typeof own(body, "topup_url") !== "string") return null;
+  const figure = (key: string): string => {
+    const value = own(body, key);
+    if (typeof value === "string") return value;
+    throw new VorqError(`the endpoint's 402 names a top-up URL but no ${key}`, {
+      type: "invalid_response",
+      statusCode: 402,
+    });
+  };
+  const envelope = own(body, "error");
+  const stated = isRecord(envelope) ? own(envelope, "message") : undefined;
+  return new TopUpRequired(
+    typeof stated === "string" && stated !== ""
+      ? stated
+      : `the available balance of ${figure("available")} USD does not cover this call's ` +
+          `${figure("lock")} USD lock; top up at ${figure("topup_url")}`,
+    {
+      owner: figure("owner"),
+      available: figure("available"),
+      lock: figure("lock"),
+      topupUrl: figure("topup_url"),
+    },
+  );
 }

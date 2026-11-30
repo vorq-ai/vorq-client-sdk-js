@@ -31,6 +31,19 @@ export async function signedByKey(address: Address, message: string, signature: 
   }
 }
 
+/**
+ * A 65-byte signature in the yParity form (`v` 0/1), as some accounts (KMS,
+ * server wallets) return it, rewritten to `v` 27/28: the registry and the
+ * coordinator take no other. Anything else comes back unchanged.
+ */
+export function ecrecoverForm(signature: Hex): Hex {
+  if (size(signature) !== 65) return signature;
+  const v = signature.slice(-2);
+  if (v === "00") return `0x${signature.slice(2, -2)}1b`;
+  if (v === "01") return `0x${signature.slice(2, -2)}1c`;
+  return signature;
+}
+
 export function asSignature(result: unknown, signer: string, what: string): Hex {
   if (typeof result !== "string" || !/^0x([0-9a-fA-F]{2})+$/.test(result)) {
     throw new VorqError(

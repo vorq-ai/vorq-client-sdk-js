@@ -208,7 +208,31 @@ export class InsufficientBalance extends VorqError {
   }
 }
 
-const STATUS_MAP: ReadonlyMap<number, new (m: string, o?: VorqErrorOptions) => VorqError> =
+/**
+ * A provider's sync endpoint answered `402`: the wallet's available balance
+ * does not cover the call's lock. Nothing was charged and nothing is paid here;
+ * top up at `topupUrl` (an x402 `exact` payment), then call again.
+ *
+ * `available` and `lock` are USD decimal strings.
+ */
+export class TopUpRequired extends VorqError {
+  readonly owner: string;
+  readonly available: string;
+  readonly lock: string;
+  readonly topupUrl: string;
+  constructor(
+    message: string,
+    options: { owner: string; available: string; lock: string; topupUrl: string },
+  ) {
+    super(message, { type: "insufficient_funds", code: "insufficient_funds", statusCode: 402 });
+    this.owner = options.owner;
+    this.available = options.available;
+    this.lock = options.lock;
+    this.topupUrl = options.topupUrl;
+  }
+}
+
+const STATUS_MAP:ReadonlyMap<number, new (m: string, o?: VorqErrorOptions) => VorqError> =
   new Map([
     [400, ValidationError],
     [401, AuthenticationError],

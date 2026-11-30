@@ -59,7 +59,7 @@ import { formatUsd, isUsd, parseUsd } from "./money.js";
 import { UINT32_MAX, parseCeiling } from "./terms.js";
 import { asBigInt } from "./scalars.js";
 import { declareUnits } from "./units.js";
-import { batchPollInterval, normalizeSla, slaSeconds } from "./sla.js";
+import { batchPollInterval, jobWindow, slaSeconds } from "./sla.js";
 import type { Balance, SealLineArgs, SealMemo, SealedLine, VorqFile } from "./client.js";
 import type { Models } from "./models.js";
 import type { Cipher, Signer } from "./signer/types.js";
@@ -311,7 +311,7 @@ export class Batches {
     completionWindow = "24h",
     options: BatchSubmitOptions = {},
   ): Promise<BatchHandle> {
-    const window = normalizeSla(completionWindow);
+    const window = jobWindow(completionWindow);
     if (!WINDOWS.includes(window)) {
       // The SDK is what turned a tier name into a window, so the coordinator's
       // own `invalid_completion_window` would name a value the caller never

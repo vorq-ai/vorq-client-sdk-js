@@ -5,9 +5,15 @@
  * `"24h"`) anywhere an SLA is taken, and normalizes to the raw window before
  * sending. Unknown strings pass through verbatim so a network-added window
  * needs no SDK update.
+ *
+ * `"sync"` is the zero-length window (`sla: 0`): a provider's own endpoint,
+ * called directly (`syncEndpoint`). It names asks in the book and is never a
+ * job's window.
  */
 
-const TIER_ALIASES: Readonly<Record<string, string>> = { async: "1h", batch: "24h" };
+import { ValidationError } from "./errors.js";
+
+const TIER_ALIASES: Readonly<Record<string, string>> = { sync: "0s", async: "1h", batch: "24h" };
 const UNIT_SECONDS: Readonly<Record<string, number>> = { h: 3600, m: 60, s: 1 };
 
 /**
@@ -26,6 +32,30 @@ export function normalizeSla(value: string): string {
   // `Object.hasOwn`, not a bare index: an index reads through the prototype, so
   // `normalizeSla("toString")` would hand back a Function typed as a string.
   return Object.hasOwn(TIER_ALIASES, value) ? TIER_ALIASES[value]! : value;
+}
+
+/**
+ * A job's window: the alias resolved, and a zero-length one refused before
+ * anything is sent, so no order can be placed against a sync ask.
+ */
+export function jobWindow(value: string): string {
+  const window = normalizeSla(value);
+  if (slaSeconds(window) === 0) {
+    throw new ValidationError(
+      `${JSON.stringify(value)} is the sync tier, which is not a job tier: call the ` +
+        "provider's endpoint from client.syncEndpoint(model), or submit with \"async\" or \"batch\"",
+      { type: "invalid_request_error" },
+    );
+  }
+  return window;
+}
+
+/** The tier names, by the window seconds a listed ask carries. */
+const SECONDS_TIER: Readonly<Record<number, string>> = { 0: "sync", 3600: "async", 86400: "batch" };
+
+/** The tier an ask's window is, or `null` for a window no tier names. */
+export function tierOf(seconds: number): string | null {
+  return Object.hasOwn(SECONDS_TIER, seconds) ? SECONDS_TIER[seconds]! : null;
 }
 
 /**

@@ -9,7 +9,7 @@
  */
 
 import type { Address, Hex } from "viem";
-import type { ChainContext, OrderTerms } from "../terms.js";
+import type { ChainContext, OrderTerms, SyncCall, SyncKey } from "../terms.js";
 
 /**
  * Holds the wallet key; signs orders, balance moves and the sign-in header.
@@ -25,6 +25,19 @@ export interface Signer {
   signOrderV2(terms: OrderTerms, ctx: ChainContext): Promise<Hex>;
 
   signCancel(jobId: Hex, issuedAt: bigint, ctx: ChainContext): Promise<Hex>;
+
+  /**
+   * A sync call's `SyncCall` under the JobRegistry's domain, `owner` filled in
+   * with this signer's address.
+   */
+  signSyncCall(call: SyncCall, ctx: ChainContext): Promise<Hex>;
+
+  /**
+   * A session's `SyncKey` under the JobRegistry's domain, `owner` filled in
+   * with this signer's address. A signer that has it gets a session from
+   * `syncFetch`: one signature, then a stored key signs each call.
+   */
+  signSyncKey?(key: SyncKey, ctx: ChainContext): Promise<Hex>;
 
   /**
    * A deposit into the prepaid balance: EIP-3009 `ReceiveWithAuthorization`

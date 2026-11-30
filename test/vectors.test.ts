@@ -11,8 +11,11 @@ import {
   ORDER_TYPES,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
+  SYNC_KEY_TYPES,
   orderDomain,
   paymentDomain,
+  syncKeyMessage,
 } from "../src/terms.js";
 import { ADDRESSES, CASES, CTX, VECTORS, localTypes, message } from "./vectors-loader.js";
 
@@ -144,6 +147,8 @@ describe("signing-v3 tables and digests", () => {
       ["order-designated", ORDER_TYPES],
       ["cancel", CANCEL_TYPES],
       ["payment-authorization", RECEIVE_AUTHORIZATION_TYPES],
+      ["sync-call", SYNC_CALL_TYPES],
+      ["sync-key", SYNC_KEY_TYPES],
     ];
 
     it.each(TABLES)("%s matches this SDK's table member for member", (name, table) => {
@@ -190,6 +195,40 @@ describe("signing-v3 tables and digests", () => {
       expect(await recoverAgainstVector("cancel", signature)).toBe(LOCAL.address);
     });
 
+    it("signSyncCall reproduces the sync-call signature byte for byte", async () => {
+      // The vector's signer is the local key, so RFC 6979 gives the same bytes.
+      const m = message("sync-call");
+      expect(CASES["sync-call"]!.signer).toBe(LOCAL.address);
+      const call = {
+        provider: Number(m.provider),
+        cap: m.cap as bigint,
+        expiry: m.expiry as bigint,
+        nonce: m.nonce as `0x${string}`,
+      };
+      const signature = await new PrivateKeySigner(LOCAL_KEY).signSyncCall(call, CTX);
+      expect(signature).toBe(CASES["sync-call"]!.signature);
+      expect(await new AccountSigner(LOCAL).signSyncCall(call, CTX)).toBe(signature);
+      expect(await recoverAgainstVector("sync-call", signature)).toBe(LOCAL.address);
+      expect(orderDomain(CTX)).toEqual(CASES["sync-call"]!.typed_data.domain);
+    });
+
+    it("SYNC_KEY_TYPES reproduces the sync-key digest, and the vector's signature recovers to its owner", async () => {
+      const m = message("sync-key");
+      const typed = {
+        domain: orderDomain(CTX),
+        types: SYNC_KEY_TYPES,
+        primaryType: "SyncKey",
+        message: syncKeyMessage(m.owner as Address, { key: m.key as Address, expiry: m.expiry as bigint }),
+      } as const;
+      expect(hashTypedData(typed)).toBe(CASES["sync-key"]!.digest);
+      expect(await recoverTypedDataAddress({ ...typed, signature: CASES["sync-key"]!.signature })).toBe(
+        CASES["sync-key"]!.signer,
+      );
+      expect(CASES["sync-key"]!.signer).toBe(m.owner);
+      // The vector's owner is the local key, so RFC 6979 gives the same bytes.
+      expect(await LOCAL.signTypedData(typed)).toBe(CASES["sync-key"]!.signature);
+    });
+
     it("signDepositAuthorization lands on the payment-authorization digest", async () => {
       const m = message("payment-authorization");
       const signature = await new PrivateKeySigner(LOCAL_KEY).signDepositAuthorization(
@@ -215,7 +254,7 @@ describe("signing-v3 tables and digests", () => {
     it("the file's own payloads hash to the digests it publishes", () => {
       // The file's internal consistency — if this fails the copy is corrupt,
       // and no amount of local correctness will help.
-      for (const name of ["order-designated", "order-open", "cancel", "payment-authorization"]) {
+      for (const name of ["order-designated", "order-open", "cancel", "payment-authorization", "sync-call", "sync-key"]) {
         expect(
           hashTypedData({
             domain: CASES[name]!.typed_data.domain,

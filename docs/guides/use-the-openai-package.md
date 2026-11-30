@@ -1,6 +1,6 @@
 ---
 title: Use the openai package
-description: Run the stock openai npm package against VORQ through the sealing transport, sealingFetch.
+description: Run the stock openai npm package against VORQ through the sealing transport, sealingFetch, or stream from a provider's sync endpoint with syncFetch.
 ---
 
 The coordinator never accepts a plaintext prompt, so a plain `POST /v1/responses` is refused.
@@ -115,9 +115,70 @@ if (batch.status === "completed" && batch.output_file_id) {
 The output file's rows reference sealed results; the native `batchHandle.results()` fetches and
 opens them for you.
 
+## Stream from a sync endpoint
+
+The sync tier is served by a provider's own OpenAI-compatible endpoint: a direct, streamed
+Chat Completions call, charged from the same prepaid balance when it ends. Nothing is sealed
+on this path; the provider sees the request. Find the endpoint with `client.syncEndpoint(model)`
+and pass `syncFetch` as the client's `fetch`:
+
+```ts
+import OpenAI from "openai";
+import { Client, PrivateKeySigner, syncFetch } from "@vorq-ai/client-sdk";
+
+const signer = new PrivateKeySigner();          // $VORQ_WALLET_KEY
+const sync = await new Client({ signer }).syncEndpoint("moonshotai/kimi-k3.1-pro:mxfp4");
+
+const openai = new OpenAI({
+  baseURL: `${sync.url}/v1`,
+  apiKey: "unused",
+  fetch: syncFetch(sync, { signer }),
+});
+
+const stream = await openai.chat.completions.create({
+  model: sync.model,
+  messages: [{ role: "user", content: "Say hello." }],
+  stream: true,
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.content ?? "");
+```
+
+`sync.rateIn`, `sync.rateInCached` and `sync.rateOut` are the provider's sync rates. Every call
+carries a typed signature in the x402 `PAYMENT-SIGNATURE` header: the provider, the most that
+call may cost, fee included (priced from its body at those rates), and a fresh nonce. Either
+way the wallet can spend its whole balance.
+
+- **A key wallet** (`PrivateKeySigner`) signs each call itself. The signature is valid for 72
+  hours (`sync.consentSecs`) and lets the settlement batch debit the wallet during that time.
+- **A browser wallet** (`BrowserWalletSigner`) signs once per session: one prompt approves a
+  throwaway key kept in `localStorage`, and that key signs each call. See
+  [the session](../reference/sealing-fetch.md#the-browser-session).
+
+Sync calls need a key wallet, or a browser wallet that is one. A smart account cannot make sync
+calls; it can still deposit, run jobs and withdraw. When the balance does not cover the call,
+the `openai` client throws `APIConnectionError` whose `cause` is a
+[`TopUpRequired`](../reference/errors.md#topuprequired) naming the top-up URL, after its retries;
+set `maxRetries: 0` to have it at once.
+
+`syncEndpoint` answers the cheapest provider. To choose, name one or set rate ceilings; with no
+ask left it raises `ValidationError` (`no_sync_ask`):
+
+```ts
+const sync = await new Client({ signer }).syncEndpoint("moonshotai/kimi-k3.1-pro:mxfp4", {
+  provider: 3,
+  maxRateIn: "0.40",
+  maxRateOut: "2.00",
+});
+```
+
+`syncFetch` holds the rates and protocol fee from when `syncEndpoint` answered. If either rises,
+calls are answered `402` `invalid_payment` until the app calls `syncEndpoint` again and builds a
+new `syncFetch`.
+
 ## What is not available
 
-- `stream: true`, on create or retrieve: a sealed result is one object delivered at settlement.
+- `stream: true` on the sealed surface, on create or retrieve: a sealed result is one object
+  delivered at settlement. Streaming is the [sync endpoint](#stream-from-a-sync-endpoint)'s.
 - `metadata` on a response: a caller-chosen identifier would link your jobs across providers.
 - Chat Completions, audio, images, moderations, file uploads and every other route outside the
   short forwarded list.

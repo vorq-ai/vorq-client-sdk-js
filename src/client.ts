@@ -8,7 +8,7 @@
 
 import { encodeFunctionData, isAddress, type Address, type Hex } from "viem";
 
-import { ChainContext, OrderTerms, capFor, parseCeiling, parseRate } from "./terms.js";
+import { ChainContext, OrderTerms, capFor, parseCeiling, parseRate, syncConsentSecs } from "./terms.js";
 import { toHex } from "./crypto/bytes.js";
 // A value import, and the reason `batches.ts` may only import from here with
 // `import type`: two runtime imports would be a real module cycle.
@@ -37,7 +37,7 @@ import { own } from "./own.js";
 import { checkInput } from "./params.js";
 import { formatUsd, isUsd, parseUsd } from "./money.js";
 import { asBigInt } from "./scalars.js";
-import { normalizeSla, slaSeconds, windowFromSeconds } from "./sla.js";
+import { jobWindow, slaSeconds, tierOf, windowFromSeconds } from "./sla.js";
 import {
   buildContainer,
   commitmentOf,
@@ -51,20 +51,17 @@ import { ENVELOPE_VERSION, INLINE_MAX_BYTES } from "./crypto/domains.js";
 import type { Cipher, Signer } from "./signer/types.js";
 import { envWalletSigner } from "./signer/private-key.js";
 import { SealedBoxCipher, deriveResultCipher } from "./crypto/cipher.js";
-import { SIGN_IN_MAX_TTL_SECONDS, signInExpiry, signInHeader } from "./siwx.js";
+import {
+  REFRESH_SKEW_SECONDS,
+  SIGN_IN_MAX_TTL_SECONDS,
+  defaultSignInTtl,
+  signInExpiry,
+  signInHeader,
+} from "./siwx.js";
 import { canonicalBytes, declareUnits, toBase64 } from "./units.js";
 
 export const DEFAULT_BASE_URL = "https://api.vorq.co";
 
-/** Re-sign this many seconds before the sign-in header expires. */
-const REFRESH_SKEW_SECONDS = 60;
-
-/**
- * A sign-in's lifetime when the caller names none: 5 minutes for a key, which
- * signs silently; the full hour for a signer in a page, where every header is a
- * wallet prompt.
- */
-const KEY_SIGN_IN_TTL_SECONDS = 300;
 
 /**
  * The environment, if there is one.
@@ -305,7 +302,10 @@ export interface WithdrawCall {
 export interface Ask {
   providerId: number;
   modelId: number;
+  /** The window, in seconds; `0` is the sync tier. */
   sla: number;
+  /** The tier that window is (`"sync"`, `"async"`, `"batch"`), or `null` for one no tier names. */
+  tier: string | null;
   /** USD per 1M units of work, a decimal string (e.g. `"0.05"`). */
   rateIn: string;
   rateOut: string;
@@ -550,7 +550,42 @@ export interface ProviderRecord {
   /** A Curve25519 key, `0x`-prefixed on this route. */
   boxKey: string;
   listed: boolean;
+  /**
+   * The provider's own base URL (`https://<name>.vorq.co`, no `/v1`), listed by
+   * this coordinator, or `null` for a provider that serves no sync tier.
+   */
+  readonly endpoint: string | null;
   raw: Record<string, unknown>;
+}
+
+/** What narrows `Client.syncEndpoint`'s choice of ask. */
+export interface SyncEndpointOptions {
+  /** The only provider whose sync ask is taken. */
+  provider?: number;
+  /** The most the ask may charge, in USD per 1M units as decimal strings. */
+  maxRateIn?: string | null;
+  maxRateOut?: string | null;
+}
+
+/** Where a model's sync tier is served, and at what rates (`Client.syncEndpoint`). */
+export interface SyncEndpoint {
+  /** The provider's base URL; the OpenAI base URL is `${url}/v1`. */
+  url: string;
+  providerId: number;
+  /** The model name `chat.completions` takes, and its catalog id. */
+  model: string;
+  modelId: number;
+  /** The sync ask, in USD per 1M units of work as decimal strings. */
+  rateIn: string;
+  rateInCached: string;
+  rateOut: string;
+  /**
+   * The deployment, read afresh from `GET /evm/chain`: each call's signature is
+   * under its JobRegistry's domain, and its decimals and fee price the call's cap.
+   */
+  chain: ChainContext;
+  /** How long a sync call's signature lasts, in seconds (`sync_consent_secs`). */
+  consentSecs: number;
 }
 
 export interface AllowlistEntry {
@@ -732,9 +767,7 @@ export class Client {
     this.escrowClock = opt("clock") ?? wallNow;
     this.fetchImpl = opt("fetch") ?? globalThis.fetch.bind(globalThis);
     this.gateway = resolveGateway(opt("gateway"));
-    const ttl =
-      opt("signInTtlSeconds") ??
-      (this.signer?.signInOrigin !== undefined ? SIGN_IN_MAX_TTL_SECONDS : KEY_SIGN_IN_TTL_SECONDS);
+    const ttl = opt("signInTtlSeconds") ?? defaultSignInTtl(this.signer);
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > SIGN_IN_MAX_TTL_SECONDS) {
       throw new ValidationError(
         `signInTtlSeconds is 1 to ${SIGN_IN_MAX_TTL_SECONDS} whole seconds, got ${ttl}`,
@@ -922,10 +955,14 @@ export class Client {
         const r = row as Record<string, unknown>;
         const rateIn = usdOr(own(r, "rate_in"));
         const cached = own(r, "rate_in_cached");
+        // The tier from the row's own `sla` only: `asNumber` reads an absent one
+        // as `0`, which is the sync tier's window.
+        const sla = asBigInt(own(r, "sla"));
         return {
           providerId: asNumber(own(r, "provider_id")),
           modelId: asNumber(own(r, "model_id")),
-          sla: asNumber(own(r, "sla")),
+          sla: Number(sla ?? 0),
+          tier: sla === null ? null : tierOf(Number(sla)),
           rateIn,
           rateOut: usdOr(own(r, "rate_out")),
           rateInCached: isUsd(cached) ? cached : rateIn,
@@ -1154,14 +1191,102 @@ export class Client {
     if (name !== null && typeof name !== "string") {
       refuseFigure(`GET /evm/providers/${Math.trunc(id)}`, "name", "is not a string or null");
     }
+    const endpoint = own(row, "endpoint");
+    if (endpoint !== null && typeof endpoint !== "string") {
+      refuseFigure(`GET /evm/providers/${Math.trunc(id)}`, "endpoint", "is not a string or null");
+    }
     return {
       providerId: asNumber(own(row, "provider_id")),
       operator: String(own(row, "operator") ?? ""),
       name,
       boxKey: String(own(row, "box_key") ?? ""),
       listed: own(row, "listed") === true,
+      endpoint,
       raw: row,
     };
+  }
+
+  /**
+   * Where `model`'s sync tier is served: the provider listing a sync ask
+   * (`sla: 0`) for it with an endpoint, and that ask's rates. Asks rank
+   * cheapest first by `rateIn + rateOut`, then by provider id; one whose
+   * provider lists no endpoint is passed over. `provider` keeps only that
+   * provider's ask; `maxRateIn` / `maxRateOut` keep only asks at or under
+   * them. None left raises `ValidationError` (`code: "no_sync_ask"`).
+   *
+   * Call the endpoint with the stock `openai` package and `syncFetch`.
+   * `GET /evm/chain` is read afresh for `fee_bps`, which the chain can change,
+   * and for `sync_consent_secs`, which a missing value refuses.
+   */
+  async syncEndpoint(model: string, options: SyncEndpointOptions = {}): Promise<SyncEndpoint> {
+    const opts = options as Record<string, unknown>;
+    const provider = own(opts, "provider") ?? null;
+    if (provider !== null && (typeof provider !== "number" || !Number.isSafeInteger(provider) || provider < 1)) {
+      throw new ValidationError(
+        `provider must be a positive integer provider id, got ${JSON.stringify(provider)}`,
+        { type: "invalid_request_error" },
+      );
+    }
+    // A ceiling that is not a USD string is refused before anything is read.
+    for (const field of ["maxRateIn", "maxRateOut"] as const) {
+      const value = own(opts, field) ?? null;
+      if (value !== null && !isUsd(value)) parseRate(value, field, 0);
+    }
+    const chain = await this.transport.json("GET", "/evm/chain");
+    const ctx = ChainContext.fromWire(chain);
+    const consentSecs = syncConsentSecs(chain);
+    const maxIn = parseCeiling(own(opts, "maxRateIn"), "maxRateIn", ctx.decimals);
+    const maxOut = parseCeiling(own(opts, "maxRateOut"), "maxRateOut", ctx.decimals);
+    const limits = [
+      provider === null ? null : `provider ${provider}`,
+      maxIn === null ? null : `maxRateIn ${JSON.stringify(own(opts, "maxRateIn"))}`,
+      maxOut === null ? null : `maxRateOut ${JSON.stringify(own(opts, "maxRateOut"))}`,
+    ]
+      .filter((limit) => limit !== null)
+      .join(", ");
+    const modelId = await this.modelIdFor(model);
+    const listed: Ask[] = [];
+    for (let offset: number | null = 0; offset !== null; ) {
+      const page = await this.asks({ model: modelId, offset });
+      listed.push(...page.asks.filter((ask) => ask.tier === "sync"));
+      offset = page.nextOffset;
+    }
+    const cost = (ask: Ask): bigint =>
+      parseUsd(ask.rateIn, ctx.decimals) + parseUsd(ask.rateOut, ctx.decimals);
+    const asks = listed.filter(
+      (ask) =>
+        (provider === null || ask.providerId === provider) &&
+        (maxIn === null || parseUsd(ask.rateIn, ctx.decimals) <= maxIn) &&
+        (maxOut === null || parseUsd(ask.rateOut, ctx.decimals) <= maxOut),
+    );
+    asks.sort((a, b) => {
+      const d = cost(a) - cost(b);
+      return d !== 0n ? (d < 0n ? -1 : 1) : a.providerId - b.providerId;
+    });
+    for (const ask of asks) {
+      const { endpoint } = await this.providers(ask.providerId);
+      if (endpoint === null) continue;
+      return {
+        url: endpoint,
+        providerId: ask.providerId,
+        model,
+        modelId,
+        rateIn: ask.rateIn,
+        rateInCached: ask.rateInCached,
+        rateOut: ask.rateOut,
+        chain: ctx,
+        consentSecs,
+      };
+    }
+    throw new ValidationError(
+      listed.length === 0
+        ? `no provider lists a sync ask for ${JSON.stringify(model)}`
+        : asks.length === 0
+          ? `no sync ask for ${JSON.stringify(model)} matches ${limits}`
+          : `no provider with a sync ask for ${JSON.stringify(model)}` +
+            `${limits === "" ? "" : ` matching ${limits}`} lists an endpoint`,
+      { type: "invalid_request_error", code: "no_sync_ask" },
+    );
   }
 
   /**
@@ -1378,7 +1503,7 @@ export class Client {
     const rawInput = arg("input");
     const payloadInput: Record<string, unknown> =
       typeof rawInput === "string" ? { input: rawInput } : rawInput;
-    const window = normalizeSla(arg("sla") ?? "batch");
+    const window = jobWindow(arg("sla") ?? "batch");
 
     if (arg("validateParams") !== false) {
       let schema: unknown = null;
@@ -1630,6 +1755,7 @@ export class Client {
     // `provider` here is the one that chooses the seal recipient.
     const arg = <K extends keyof SealLineArgs>(key: K): SealLineArgs[K] =>
       own(args as unknown as Record<string, unknown>, key) as SealLineArgs[K];
+    const window = jobWindow(arg("window"));
     const { unitsIn, unitsOut } = declareUnits(arg("payloadInput"), arg("unitsOut"));
     const ctx = arg("ctx");
     const memo = arg("memo") ?? { records: new Map(), modelIds: new Map() };
@@ -1650,13 +1776,13 @@ export class Client {
     const terms = new OrderTerms({
       c,
       modelId: await once(memo.modelIds, arg("model"), () => this.modelIdFor(arg("model"))),
-      slaSecs: slaSeconds(arg("window")),
+      slaSecs: slaSeconds(window),
       rateIn: parseRate(arg("rateIn"), "rate_in", ctx.decimals),
       rateOut: parseRate(arg("rateOut"), "rate_out", ctx.decimals),
       unitsIn,
       unitsOut,
       designated,
-      expiresAt: this.expiresAt(arg("window")),
+      expiresAt: this.expiresAt(window),
     });
     return {
       url: arg("url"),

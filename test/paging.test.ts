@@ -217,7 +217,7 @@ describe("the ask book", () => {
       json({ asks: [{ ...row, rate_in_cached: "0.00075" }], as_of_block: 9 }, 200, WHOLE),
     );
     expect((await c.asks()).asks).toEqual([
-      { providerId: 7, modelId: 3, sla: 3600, rateIn: "0.0015", rateOut: "0.006", rateInCached: "0.00075" },
+      { providerId: 7, modelId: 3, sla: 3600, tier: "async", rateIn: "0.0015", rateOut: "0.006", rateInCached: "0.00075" },
     ]);
   });
 });

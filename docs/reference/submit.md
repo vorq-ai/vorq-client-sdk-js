@@ -107,6 +107,11 @@ take, and `ValidationError` is raised as well. A resting order is paid at the ra
 
 A `"batch"` job usually takes minutes to a few hours; 24 hours is the maximum.
 
+`"sync"` (window `0`) names the asks a provider serves on its own endpoint. It is not a job
+tier: `submit` refuses it, and any zero-length window, with `ValidationError` before anything
+is sent. Call the endpoint instead; see
+[Use the openai package](../guides/use-the-openai-package.md#stream-from-a-sync-endpoint).
+
 Other windows of the form `<n>h`, `<n>m` or `<n>s` are signed as written and validated by the
 network; a string of any other form is signed as 3600 s. Job rows report the window as `vorq.sla_secs`.
 

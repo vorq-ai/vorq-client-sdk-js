@@ -5,7 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { AccountSigner } from "../src/signer/account.js";
 import { PrivateKeySigner } from "../src/signer/private-key.js";
-import { SIGN_IN_MAX_TTL_SECONDS, signInExpiry, signInHeader, signInSignedByKey } from "../src/siwx.js";
+import {
+  SIGN_IN_MAX_TTL_SECONDS,
+  signInExpiry,
+  signInHeader,
+  signInSignedByKey,
+} from "../src/siwx.js";
 
 /**
  * `siwx-v1.json` — the shared SIGN-IN-WITH-X vector every repo asserts. Its
@@ -29,7 +34,13 @@ interface Case {
 
 const VECTOR = JSON.parse(
   readFileSync(fileURLToPath(new URL("./vectors/siwx-v1.json", import.meta.url)), "utf8"),
-) as { private_key: string; address: string; key_order: string[]; max_lifetime_seconds: number; cases: Case[] };
+) as {
+  private_key: string;
+  address: string;
+  key_order: string[];
+  max_lifetime_seconds: number;
+  cases: Case[];
+};
 
 /** The options a case's payload stands for. */
 function optionsOf(c: Case) {

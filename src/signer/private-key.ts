@@ -12,10 +12,13 @@ import {
   CANCEL_TYPES,
   ORDER_TYPES,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
   orderDomain,
   paymentDomain,
+  syncCallMessage,
   type ChainContext,
   type OrderTerms,
+  type SyncCall,
 } from "../terms.js";
 import { own } from "../own.js";
 import type { Signer } from "./types.js";
@@ -99,7 +102,7 @@ export class PrivateKeySigner implements Signer {
     return true;
   }
 
-  // The three chain-bound methods. Each takes its `ChainContext` explicitly:
+  // The chain-bound methods. Each takes its `ChainContext` explicitly:
   // the two VORQ domains differ in exactly one member — `verifyingContract` —
   // so a signer that guessed would produce a signature that recovers to a
   // stranger and is refused by nothing until the chain refuses it.
@@ -119,6 +122,15 @@ export class PrivateKeySigner implements Signer {
       types: CANCEL_TYPES,
       primaryType: "Cancel",
       message: { jobId, issuedAt },
+    });
+  }
+
+  async signSyncCall(call: SyncCall, ctx: ChainContext): Promise<Hex> {
+    return this.account.signTypedData({
+      domain: orderDomain(ctx),
+      types: SYNC_CALL_TYPES,
+      primaryType: "SyncCall",
+      message: syncCallMessage(this.address, call),
     });
   }
 

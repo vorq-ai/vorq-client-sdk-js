@@ -23,6 +23,21 @@ export const SIGN_IN_HEADER = "SIGN-IN-WITH-X";
 /** The longest lifetime the coordinator accepts, `expirationTime − issuedAt`, in seconds. */
 export const SIGN_IN_MAX_TTL_SECONDS = 3600;
 
+/**
+ * A sign-in's lifetime when the caller names none: 5 minutes for a key, which
+ * signs silently; the full hour for a signer in a page, where every header is a
+ * wallet prompt.
+ */
+export const KEY_SIGN_IN_TTL_SECONDS = 300;
+
+/** Re-sign this many seconds before a held header expires. */
+export const REFRESH_SKEW_SECONDS = 60;
+
+/** The lifetime a signer's headers get when the caller names none. */
+export function defaultSignInTtl(signer: Signer | null): number {
+  return signer?.signInOrigin !== undefined ? SIGN_IN_MAX_TTL_SECONDS : KEY_SIGN_IN_TTL_SECONDS;
+}
+
 export interface SignInOptions {
   /** The host (with port, if any) the sign-in is for; `uri`'s host must equal it. */
   domain: string;

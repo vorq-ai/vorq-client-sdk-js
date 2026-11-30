@@ -16,10 +16,10 @@ const SURFACE = [
   "DerivedKeyMismatch", "EmbeddingResult", "EscrowKeyUnverified", "InsufficientBalance",
   "JobError", "JobFailed",
   "JobHandle", "MediaResult", "NoWalletError", "NotFoundError", "PrivateKeySigner",
-  "ResultIntegrityError", "SealedBoxCipher", "StateConflictError", "TextResult",
+  "ResultIntegrityError", "SealedBoxCipher", "StateConflictError", "TextResult", "TopUpRequired",
   "TransportError", "ValidationError", "VerificationError", "Verifier", "VorqError",
   "WaitTimeout", "WalletRejectedError", "deriveResultCipher", "generateResultKey",
-  "sealingFetch", "signInHeader", "signInSignedByKey",
+  "sealingFetch", "signInHeader", "signInSignedByKey", "syncFetch",
 ].sort();
 
 /** The namespace by name, for the assertions that iterate `SURFACE`. */
@@ -49,6 +49,10 @@ const ERRORS: ReadonlyArray<readonly [string, () => sdk.VorqError]> = [
   [
     "InsufficientBalance",
     () => new sdk.InsufficientBalance("x", { balance: "1", required: "3", shortfall: "2" }),
+  ],
+  [
+    "TopUpRequired",
+    () => new sdk.TopUpRequired("x", { owner: "0x0", available: "1", lock: "3", topupUrl: "https://t" }),
   ],
   ["ContainerError", () => new sdk.ContainerError("too_short", "x")],
   ["DerivedKeyMismatch", () => new sdk.DerivedKeyMismatch("x")],
@@ -174,6 +178,18 @@ async function pinTypeOnlySurface(): Promise<void> {
   const signer: sdk.Signer = new sdk.AccountSigner(account);
   const smart: sdk.Signer = new sdk.AccountSigner(smartAccount);
   const held: string | null = client.signInHeader;
+  const narrowed: sdk.SyncEndpointOptions = { provider: 1, maxRateIn: "1", maxRateOut: "2" };
+  const sync: sdk.SyncEndpoint = await client.syncEndpoint("a-model", narrowed);
+  const fetchOptions: sdk.SyncFetchOptions = { signer };
+  const signed: sdk.SealingFetch = sdk.syncFetch(sync, fetchOptions);
+  const endpoint: string | null = (await client.providers(1)).endpoint;
+  const syncChain: sdk.ChainContext = sync.chain;
+  const consentSecs: number = sync.consentSecs;
+  const call: sdk.SyncCall = { provider: sync.providerId, cap: 1n, expiry: 1n, nonce: `0x${"00".repeat(32)}` };
+  const callSignature: `0x${string}` = await signer.signSyncCall(call, syncChain);
+  const syncKey: sdk.SyncKey = { key: account.address, expiry: 1n };
+  const keySignature: `0x${string}` | undefined = await signer.signSyncKey?.(syncKey, syncChain);
+  void [sync, fetchOptions, signed, endpoint, consentSecs, callSignature, keySignature];
   void [models, model, ctx, allowlist, entry, memo, sealArgs, line, options, summary, perModel, funds,
     exit, payout, exitAt, signIn, header, byKey, signer, smart, held];
 }

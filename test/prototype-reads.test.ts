@@ -1977,7 +1977,7 @@ describe("batches — the lines and options a submit is built from", () => {
  */
 describe("client — the provider record a payload is sealed to", () => {
   /** A row that states an id and nothing else — no `box_key` at all. */
-  const silentProvider: Route = [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null })];
+  const silentProvider: Route = [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, endpoint: null })];
   const ATTACKER_KEY = `0x${"99".repeat(32)}`;
 
   // Site: `own(row, "box_key")` in `Client.providers`.
@@ -2155,6 +2155,8 @@ describe("client — the escrow announcement, the file row and the listings", ()
       providerId: 0,
       modelId: 0,
       sla: 0,
+      // An absent window names no tier: read as `0`, it would be the sync tier.
+      tier: null,
       rateIn: "0",
       rateOut: "0",
       rateInCached: "0",

@@ -13,10 +13,13 @@ import {
   CANCEL_TYPES,
   ORDER_TYPES,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
   orderDomain,
   paymentDomain,
+  syncCallMessage,
   type ChainContext,
   type OrderTerms,
+  type SyncCall,
 } from "../terms.js";
 import { asSignature } from "./signature.js";
 import type { Signer } from "./types.js";
@@ -65,6 +68,19 @@ export class AccountSigner implements Signer {
       }),
       "the account",
       "Cancel",
+    );
+  }
+
+  async signSyncCall(call: SyncCall, ctx: ChainContext): Promise<Hex> {
+    return asSignature(
+      await this.account.signTypedData({
+        domain: orderDomain(ctx),
+        types: SYNC_CALL_TYPES,
+        primaryType: "SyncCall",
+        message: syncCallMessage(this.address, call),
+      }),
+      "the account",
+      "SyncCall",
     );
   }
 

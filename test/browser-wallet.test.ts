@@ -18,6 +18,8 @@ import {
   ORDER_TYPES,
   OrderTerms,
   RECEIVE_AUTHORIZATION_TYPES,
+  SYNC_CALL_TYPES,
+  SYNC_KEY_TYPES,
 } from "../src/terms.js";
 import { CASES, CTX, message } from "./vectors-loader.js";
 
@@ -445,6 +447,45 @@ describe("the chain-bound prompts", () => {
     expect(typed.primaryType).toBe("Cancel");
     expect(typed.types.Cancel).toEqual(CANCEL_TYPES.Cancel);
     expect(typed.message).toEqual({ jobId: m.jobId, issuedAt: String(m.issuedAt) });
+  });
+
+  it("sends the SyncCall struct under the JobRegistry's domain", async () => {
+    const { provider, sent } = recordingProvider();
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
+    const m = message("sync-call");
+    await signer.signSyncCall(
+      { provider: Number(m.provider), cap: m.cap as bigint, expiry: m.expiry as bigint, nonce: m.nonce as `0x${string}` },
+      CTX,
+    );
+
+    const typed = typedSent(sent());
+    expect(typed.domain).toEqual(CASES["sync-call"]!.typed_data.domain);
+    expect(typed.primaryType).toBe("SyncCall");
+    expect(typed.types.SyncCall).toEqual(SYNC_CALL_TYPES.SyncCall);
+    expect(typed.message).toEqual({
+      owner: signer.address,
+      provider: Number(m.provider),
+      cap: String(m.cap),
+      expiry: String(m.expiry),
+      nonce: m.nonce,
+    });
+  });
+
+  it("sends the SyncKey struct the vector publishes, under the JobRegistry's domain", async () => {
+    const { provider, sent } = recordingProvider();
+    const signer = await BrowserWalletSigner.from({ ...WALLET_A, provider });
+    const m = message("sync-key");
+    expect(signer.address).toBe(m.owner);
+    await signer.signSyncKey({ key: m.key as `0x${string}`, expiry: m.expiry as bigint }, CTX);
+
+    const [account] = sent();
+    expect(account).toBe(signer.address);
+    const typed = typedSent(sent());
+    expect(typed).toEqual({
+      ...CASES["sync-key"]!.typed_data,
+      message: { owner: signer.address, key: m.key, expiry: String(m.expiry) },
+    });
+    expect(typed.types.SyncKey).toEqual(SYNC_KEY_TYPES.SyncKey);
   });
 
   it("sends the ReceiveWithAuthorization struct under the token's four-member domain", async () => {

@@ -45,6 +45,7 @@ export const CHAIN = {
   decimals: 6,
   token_domain: { name: "USDC", version: "2" },
   fee_bps: 100,
+  sync_consent_secs: 259200,
 };
 
 export const MODELS = { data: [{ id: "m", object: "model", vorq: { model_id: 7 } }] };
@@ -248,7 +249,7 @@ export const marketRoute = (candidates?: unknown[]): Route => [
 export const baseRoutes = (providerBoxKey: string | null = RECIPIENT_PUBLIC): Route[] => [
   [/\/evm\/chain/, () => json(CHAIN)],
   [/\/v1\/models/, () => json(MODELS)],
-  [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, box_key: providerBoxKey })],
+  [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, endpoint: null, box_key: providerBoxKey })],
   [/\/v1\/balance$/, () => json(balanceBody(1_000_000_000))],
   marketRoute(),
 ];

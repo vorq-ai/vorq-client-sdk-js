@@ -161,6 +161,7 @@ same way.
 | `client.deposit(amount)` | `ReceiveWithAuthorization` typed data (the deposit). |
 | Sending `client.requestWithdrawCall()` | A transaction (`eth_sendTransaction`), paid in ETH gas. |
 | Each `handle.cancel()` | `Cancel` typed data. |
+| The first sync call through `syncFetch` | `SyncKey` typed data: one [session](../reference/sealing-fetch.md#the-browser-session), renewed when half its 72 hours is left. |
 
 Any prompt the user dismisses raises `WalletRejectedError` and sends nothing further.
 

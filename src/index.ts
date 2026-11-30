@@ -10,7 +10,7 @@ export { Client } from "./client.js";
 export type {
   Allowlist, AllowlistEntry, Ask, AskBook, Balance, ClientJob, ClientOptions, EscrowKeyAnnouncement,
   EvmJob, JobBook, JobQuery, JobsSummary, JobsSummaryModel, PagedListing,
-  ProviderRecord, SealedLine, SealLineArgs, SealMemo, SubmitArgs, VorqFile, WithdrawCall,
+  ProviderRecord, SealedLine, SealLineArgs, SealMemo, SubmitArgs, SyncEndpoint, SyncEndpointOptions, VorqFile, WithdrawCall,
 } from "./client.js";
 
 // The rest of what a public `Client` member hands back or takes. Without these
@@ -26,7 +26,7 @@ export type {
 // type-only export is invisible to `Object.keys` and would otherwise rot
 // silently.
 export type { Models, ModelRecord } from "./models.js";
-export type { ChainContext } from "./terms.js";
+export type { ChainContext, SyncCall, SyncKey } from "./terms.js";
 export type { RequestOptions } from "./transport.js";
 
 export { JobHandle } from "./jobs.js";
@@ -54,8 +54,8 @@ export { deriveResultCipher, generateResultKey, SealedBoxCipher } from "./crypto
 export { Verifier } from "./verify.js";
 export type { VerifierOptions } from "./verify.js";
 
-export { sealingFetch } from "./openai-compat.js";
-export type { SealingFetch, SealingFetchOptions } from "./openai-compat.js";
+export { sealingFetch, syncFetch } from "./openai-compat.js";
+export type { SealingFetch, SealingFetchOptions, SyncFetchOptions } from "./openai-compat.js";
 
 // `sla.ts` is deliberately NOT on the barrel: `vorq/_sla.py` is private in the
 // authority, nothing outside this package needs it, and the rule above adds
@@ -65,7 +65,7 @@ export type { SealingFetch, SealingFetchOptions } from "./openai-compat.js";
 // The full error taxonomy. Every one of these is catchable and nameable.
 export {
   AuthenticationError, BatchFailed, EscrowKeyUnverified, InsufficientBalance, JobFailed, NotFoundError,
-  ResultIntegrityError, StateConflictError, TransportError, ValidationError,
+  ResultIntegrityError, StateConflictError, TopUpRequired, TransportError, ValidationError,
   VerificationError, VorqError, WaitTimeout,
 } from "./errors.js";
 export { ContainerError } from "./crypto/container.js";
