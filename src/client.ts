@@ -551,7 +551,7 @@ export interface ProviderRecord {
   boxKey: string;
   listed: boolean;
   /**
-   * The provider's own base URL (`https://<name>.vorq.co`, no `/v1`), listed by
+   * The provider's own base URL (`https://<name>.provider.vorq.co`, no `/v1`), listed by
    * this coordinator, or `null` for a provider that serves no sync tier.
    */
   readonly endpoint: string | null;

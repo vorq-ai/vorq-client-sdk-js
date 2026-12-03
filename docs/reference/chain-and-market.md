@@ -96,7 +96,7 @@ A count that is not an integer, or an `escrowed` that is not a USD decimal strin
 `ProviderRecord`: `providerId`, `operator` (address), `name` (the curated display name, or
 `null`), `boxKey` (the Curve25519 key designated
 orders are sealed to, `0x`-prefixed), `listed`, `endpoint` (the provider's own base URL,
-`https://<name>.vorq.co`, or `null` for a provider with no sync endpoint) and `raw` (the full
+`https://<name>.provider.vorq.co`, or `null` for a provider with no sync endpoint) and `raw` (the full
 record, including any attestation evidence).
 
 ## `syncEndpoint`
