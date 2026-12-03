@@ -16,7 +16,7 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
-## [0.4.1] — Unreleased
+## [0.4.1] — 2026-12-03
 
 ### Added
 
@@ -47,7 +47,7 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 - `submit` and `sealLine` refuse a zero-length window (`"sync"`, `"0s"`) with
   `ValidationError` before anything is sent: sync is not a job tier.
 
-## [0.4.0] — Unreleased
+## [0.4.0] — not published; shipped in 0.4.1
 
 ### Changed
 
