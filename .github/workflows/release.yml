@@ -6,7 +6,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write        # npm provenance signs against this
+  id-token: write        # npm trusted publishing and provenance authenticate with this
 
 # A tag is published once. Two runs of the same tag racing each other would
 # race on the registry, so the later one waits rather than being cancelled —
@@ -38,7 +38,7 @@ jobs:
       # containing `$(…)`, backticks and quotes, and a `${{ }}` expansion is a
       # textual substitution performed before the shell ever sees the line — so
       # interpolating it here would let a crafted tag run arbitrary commands in
-      # a job that holds NODE_AUTH_TOKEN and an OIDC signing identity.
+      # a job that holds an OIDC publishing identity.
       - name: check package
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -49,9 +49,11 @@ jobs:
       - run: node scripts/check-install.mjs
       - name: publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          # No token: npm trusts this workflow file (trusted publishing, OIDC).
+          # That needs npm 11.5.1 or later, and Node 22 ships npm 10.
+          npm install -g npm@11
           # A version carrying a prerelease identifier goes to the `next` tag,
           # never to `latest`, so an `npm install @vorq-ai/client-sdk` cannot pick
           # one up by accident. The step above has already established that

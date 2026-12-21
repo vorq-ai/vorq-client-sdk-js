@@ -16,6 +16,13 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
+## [0.4.3] — 2026-12-21
+
+### Changed
+
+- Releases are published from CI by npm trusted publishing, with no stored npm token. No change
+  to the code.
+
 ## [0.4.2] — 2026-12-21
 
 ### Added
