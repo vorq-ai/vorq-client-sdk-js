@@ -160,8 +160,8 @@ the `openai` client throws `APIConnectionError` whose `cause` is a
 [`TopUpRequired`](../reference/errors.md#topuprequired) naming the top-up URL, after its retries;
 set `maxRetries: 0` to have it at once.
 
-`syncEndpoint` answers the cheapest provider. To choose, name one or set rate ceilings; with no
-ask left it raises `ValidationError` (`no_sync_ask`):
+`syncEndpoint` answers the cheapest provider, in one request. To choose, name one or set rate
+ceilings; with no ask left it raises `ValidationError` (`no_sync_ask`):
 
 ```ts
 const sync = await new Client({ signer }).syncEndpoint("moonshotai/kimi-k3.1-pro:mxfp4", {
@@ -170,6 +170,10 @@ const sync = await new Client({ signer }).syncEndpoint("moonshotai/kimi-k3.1-pro
   maxRateOut: "2.00",
 });
 ```
+
+`client.syncEndpoints()` lists every model's sync endpoints in one request, each with the
+model's `contextLength`, `maxOutputTokens`, `inputModalities` and `supportedParameters`
+(`null` where the catalog states none).
 
 `syncFetch` holds the rates and protocol fee from when `syncEndpoint` answered. If either rises,
 calls are answered `402` `invalid_payment` until the app calls `syncEndpoint` again and builds a

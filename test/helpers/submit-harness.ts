@@ -231,9 +231,10 @@ export const withinCeilings = (candidate: unknown, probe: unknown): boolean =>
   });
 
 /**
- * The node's answer to a market probe: the pinned provider, or provider 1,
- * less any whose ask is above a ceiling the probe names. Any other
- * `POST /v1/jobs` passes on to the test's own route.
+ * The node's answer to a market probe: the model's id as `MODELS` publishes it
+ * (`7` for "m"), and the pinned provider, or provider 1, less any whose ask is
+ * above a ceiling the probe names. Any other `POST /v1/jobs` passes on to the
+ * test's own route.
  */
 export const marketRoute = (candidates?: unknown[]): Route => [
   /\/v1\/jobs$/,
@@ -241,7 +242,9 @@ export const marketRoute = (candidates?: unknown[]): Route => [
     if (!isMarketProbe(body)) return null;
     const pinned = Number((body as { designated?: unknown }).designated ?? 0);
     const named = candidates ?? [marketCandidate(pinned || 1)];
-    return json({ candidates: named.filter((c) => withinCeilings(c, body)) }, 402);
+    const modelId = MODELS.data.find((m) => m.id === (body as { model?: unknown }).model)?.vorq.model_id;
+    if (modelId === undefined) return json({ error: { message: "no such model", code: "model_not_found" } }, 404);
+    return json({ model_id: modelId, candidates: named.filter((c) => withinCeilings(c, body)) }, 402);
   },
 ];
 

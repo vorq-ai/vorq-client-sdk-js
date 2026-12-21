@@ -15,6 +15,7 @@ ids**, not names; get a model's id from `Number(model.vorq.model_id)`.
 | `evmJob(jobId)` | One job row in its on-chain shape ([`EvmJob`](#jobs), a plain record). |
 | `providers(id)` | [`ProviderRecord`](#providers) |
 | `syncEndpoint(model, { provider?, maxRateIn?, maxRateOut? })` | [`SyncEndpoint`](#syncendpoint) |
+| `syncEndpoints()` | [`SyncEndpoint[]`](#syncendpoints) |
 | `allowlist({ limit?, offset? })` | [`Allowlist`](#allowlist) |
 | `escrowKey()` | [`EscrowKeyAnnouncement`](#escrowkey) |
 
@@ -101,9 +102,10 @@ record, including any attestation evidence).
 
 ## `syncEndpoint`
 
-Where a model's sync tier is served. Takes a model **name**, reads the model's sync asks
-(`sla: 0`) and answers the cheapest whose provider lists an endpoint: lowest `rateIn + rateOut`,
-then the lower provider id.
+Where a model's sync tier is served. Takes a model **name** and makes one request,
+`GET /v1/sync/models?model=…`, which answers the model's sync asks (`sla: 0`) of listed providers
+with an endpoint, ranked cheapest first: lowest `rateIn + rateOut`, then the lower provider id.
+`syncEndpoint` answers the first that passes the options.
 
 | Option | Meaning |
 | --- | --- |
@@ -119,12 +121,27 @@ The answer:
 | `providerId`, `modelId` | `number` |
 | `model` | `string` (the name `chat.completions` takes) |
 | `rateIn`, `rateInCached`, `rateOut` | `string` (USD per 1M units) |
-| `chain` | `ChainContext` (read afresh from `GET /evm/chain`: a call's signature is under its JobRegistry's domain, and its `decimals` and `feeBps` price the call's cap) |
+| `chain` | `ChainContext` (read afresh with the asks, from the answer's `chain` object: a call's signature is under its JobRegistry's domain, and its `decimals` and `feeBps` price the call's cap) |
 | `consentSecs` | `number` (how long a call's signature is valid, `sync_consent_secs`: 259200, 72 hours) |
+| `contextLength`, `maxOutputTokens` | `number \| null` (the model's context window and the most tokens one answer may carry; `null` where the catalog states none) |
+| `inputModalities`, `supportedParameters` | `string[] \| null` (the input types the model takes, like `"text"` and `"image"`, and the request parameters it honours, like `"tools"`; `null` where the catalog states none) |
 
-No sync ask for the model, none matching `provider` and the ceilings, or none whose provider
-lists an endpoint, raises `ValidationError` with `code: "no_sync_ask"`. A `GET /evm/chain` without `sync_consent_secs` raises
+No sync ask for the model, or none matching `provider` and the ceilings, raises
+`ValidationError` with `code: "no_sync_ask"`. An answer without `sync_consent_secs` raises
 `ValidationError`. Pass the answer to [`syncFetch`](./sealing-fetch.md#syncfetch).
+
+## `syncEndpoints`
+
+Every sync endpoint on the network in one request, `GET /v1/sync/models` (paged; every page is
+read). One [`SyncEndpoint`](#syncendpoint) per model and provider: models by name, and each
+model's providers cheapest first, as `syncEndpoint` ranks them. An empty list when no model is
+served at sync.
+
+```ts
+for (const e of await client.syncEndpoints()) {
+  console.log(e.model, e.providerId, e.rateIn, e.rateOut, e.contextLength);
+}
+```
 
 ## `allowlist`
 

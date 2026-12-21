@@ -39,5 +39,9 @@ An OpenAI-shaped model object plus a `vorq` block:
 | `vorq.enabled` | `boolean` | |
 | `vorq.family` | `string` | |
 | `vorq.params_schema` | `unknown` | The published input schema (JSON Schema subset). |
+| `vorq.context_length` | `number \| null` | The context window in tokens; `null` where the catalog states none. |
+| `vorq.max_output_tokens` | `number \| null` | The most tokens one answer may carry; `null` where the catalog states none. |
+| `vorq.input_modalities` | `string[] \| null` | The input types the model takes (`"text"`, `"image"`, …); `null` where the catalog states none. |
+| `vorq.supported_parameters` | `string[] \| null` | The request parameters the model honours (`"tools"`, …); `null` where the catalog states none. |
 
 Fields not named in the type are still present on the value.

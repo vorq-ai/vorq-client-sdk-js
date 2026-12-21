@@ -44,7 +44,7 @@ signature, or, on a client built with `autoDeposit: false`, raises
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `model` | `string` | — | A model id from [`client.models.list()`](./models.md). A model the catalog gives no numeric `model_id` raises `ValidationError`. |
+| `model` | `string` | — | A model id from [`client.models.list()`](./models.md). The market probe sends the name and the coordinator answers its numeric `model_id`, which the order signs; an unknown or disabled name raises `NotFoundError` (`model_not_found`). |
 | `input` | `string \| object` | — | A `string` is shorthand for `{ input: string }`. An object is the model's own input, sealed as-is. |
 | `sla` | `string` | `"batch"` | A tier (`"async"` / `"batch"`) or a window (`"1h"` / `"24h"`). See [SLA windows](#sla-windows). |
 | `maxRateIn` | `string \| null` | `null` | The most the order pays for the input side, in [USD per 1M units](../concepts/pricing-and-payment.md#rates-are-usd-per-1m-units), e.g. `"0.05"`. `null` is no ceiling on that side. See [How the rates are chosen](#how-the-rates-are-chosen). |
@@ -75,9 +75,9 @@ settlement, and a caller-chosen identifier would link your jobs to each other ac
 
 ## How the rates are chosen
 
-`submit` first asks the coordinator for the market: a `POST /v1/jobs` with the job's model,
+`submit` first asks the coordinator for the market: a `POST /v1/jobs` with the job's model name,
 window and units and your ceilings, no rates and no signature, so it costs no wallet prompt. The
-coordinator answers with every live provider that has a free slot and an ask at or under the
+coordinator answers with the model's numeric id, which the order signs, and every live provider that has a free slot and an ask at or under the
 ceilings, ranked by what this job would cost at their ask, and among equal prices the provider
 picked least recently first. `submit` signs the first candidate's **own ask** and pins the
 order to it, so providers at the same price take turns.

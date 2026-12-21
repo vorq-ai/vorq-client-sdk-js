@@ -31,7 +31,7 @@ import {
 } from "./errors.js";
 import { buildUpload, fetchBlob, resolveGateway } from "./files.js";
 import { JobHandle } from "./jobs.js";
-import { PAGE_DEFAULT_LIMIT, pageAgain, pageRows, readPage } from "./paging.js";
+import { PAGE_DEFAULT_LIMIT, pageAgain, pageRows, readPage, walkListing } from "./paging.js";
 import type { RequestOptions } from "./transport.js";
 import { own } from "./own.js";
 import { checkInput } from "./params.js";
@@ -567,7 +567,10 @@ export interface SyncEndpointOptions {
   maxRateOut?: string | null;
 }
 
-/** Where a model's sync tier is served, and at what rates (`Client.syncEndpoint`). */
+/**
+ * Where a model's sync tier is served, and at what rates (`Client.syncEndpoint`,
+ * `Client.syncEndpoints`).
+ */
 export interface SyncEndpoint {
   /** The provider's base URL; the OpenAI base URL is `${url}/v1`. */
   url: string;
@@ -580,12 +583,20 @@ export interface SyncEndpoint {
   rateInCached: string;
   rateOut: string;
   /**
-   * The deployment, read afresh from `GET /evm/chain`: each call's signature is
-   * under its JobRegistry's domain, and its decimals and fee price the call's cap.
+   * The deployment, read afresh with the asks: each call's signature is under
+   * its JobRegistry's domain, and its decimals and fee price the call's cap.
    */
   chain: ChainContext;
   /** How long a sync call's signature lasts, in seconds (`sync_consent_secs`). */
   consentSecs: number;
+  /** The model's context window in tokens, or `null` where the catalog states none. */
+  contextLength: number | null;
+  /** The most tokens one answer may carry, or `null` where the catalog states none. */
+  maxOutputTokens: number | null;
+  /** The input types the model takes (`"text"`, `"image"`, …), or `null`. */
+  inputModalities: string[] | null;
+  /** The request parameters the model honours (`"tools"`, …), or `null`. */
+  supportedParameters: string[] | null;
 }
 
 export interface AllowlistEntry {
@@ -707,6 +718,58 @@ function countFigure(what: string, rec: Record<string, unknown>, key: string): n
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value
     : refuseFigure(what, key, "is not an integer");
+}
+
+/** A model limit: a positive integer, or `null` where the catalog states none. */
+function limitFigure(what: string, rec: Record<string, unknown>, key: string): number | null {
+  const value = own(rec, key);
+  if (value === null) return null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : refuseFigure(what, key, "is not a positive integer or null");
+}
+
+/** A list of names, or `null` where the catalog states none. */
+function namesFigure(what: string, rec: Record<string, unknown>, key: string): string[] | null {
+  const value = own(rec, key);
+  if (value === null) return null;
+  return Array.isArray(value) && value.every((name) => typeof name === "string")
+    ? [...(value as string[])]
+    : refuseFigure(what, key, "is not a list of strings or null");
+}
+
+/** One `GET /v1/sync/models` row: a `SyncEndpoint` per provider entry, in its order. */
+function syncRows(row: unknown, chain: ChainContext, consentSecs: number): SyncEndpoint[] {
+  const what = "GET /v1/sync/models";
+  const r = figureRecord(what, row, "models");
+  const model = own(r, "model");
+  if (typeof model !== "string" || model === "") refuseFigure(what, "model", "is not a name");
+  const modelId = countFigure(what, r, "model_id");
+  const limits = {
+    contextLength: limitFigure(what, r, "context_length"),
+    maxOutputTokens: limitFigure(what, r, "max_output_tokens"),
+    inputModalities: namesFigure(what, r, "input_modalities"),
+    supportedParameters: namesFigure(what, r, "supported_parameters"),
+  };
+  const providers = own(r, "providers");
+  if (!Array.isArray(providers)) refuseFigure(what, "providers", "is not a list");
+  return (providers as unknown[]).map((entry) => {
+    const p = figureRecord(what, entry, "providers");
+    const url = own(p, "endpoint");
+    if (typeof url !== "string" || url === "") refuseFigure(what, "endpoint", "is not a URL");
+    return {
+      url,
+      providerId: countFigure(what, p, "provider_id"),
+      model,
+      modelId,
+      rateIn: moneyFigure(what, p, "rate_in"),
+      rateInCached: moneyFigure(what, p, "rate_in_cached"),
+      rateOut: moneyFigure(what, p, "rate_out"),
+      chain,
+      consentSecs,
+      ...limits,
+    };
+  });
 }
 
 export class Client {
@@ -1207,16 +1270,51 @@ export class Client {
   }
 
   /**
+   * `GET /v1/sync/models`, walked: the deployment, and every model's callable
+   * sync asks (a listed provider with an endpoint), models by name and asks
+   * cheapest first.
+   */
+  private async syncModels(model: string | null): Promise<SyncEndpoint[]> {
+    let chain: unknown;
+    const rows = await walkListing(async (offset) => {
+      const response = await this.transport.request("GET", "/v1/sync/models", {
+        params: {
+          model: model ?? undefined,
+          limit: PAGE_DEFAULT_LIMIT,
+          offset: offset === 0 ? undefined : offset,
+        },
+      });
+      const body = (await response.json()) as Record<string, unknown>;
+      if (offset === 0) chain = own(body, "chain");
+      return { response, rows: pageRows(body, "models", "GET /v1/sync/models") };
+    }, PAGE_DEFAULT_LIMIT);
+    // `fee_bps` and `sync_consent_secs` price and bound each call; a missing
+    // `sync_consent_secs` is refused.
+    const ctx = ChainContext.fromWire(chain);
+    const consentSecs = syncConsentSecs(chain);
+    return rows.flatMap((row) => syncRows(row, ctx, consentSecs));
+  }
+
+  /**
+   * Every sync endpoint on the network: one per model and provider, models by
+   * name and each model's providers cheapest first by `rateIn + rateOut`, then
+   * by provider id. One `GET /v1/sync/models`, paged.
+   */
+  async syncEndpoints(): Promise<SyncEndpoint[]> {
+    return this.syncModels(null);
+  }
+
+  /**
    * Where `model`'s sync tier is served: the provider listing a sync ask
    * (`sla: 0`) for it with an endpoint, and that ask's rates. Asks rank
-   * cheapest first by `rateIn + rateOut`, then by provider id; one whose
-   * provider lists no endpoint is passed over. `provider` keeps only that
-   * provider's ask; `maxRateIn` / `maxRateOut` keep only asks at or under
-   * them. None left raises `ValidationError` (`code: "no_sync_ask"`).
+   * cheapest first by `rateIn + rateOut`, then by provider id. `provider` keeps
+   * only that provider's ask; `maxRateIn` / `maxRateOut` keep only asks at or
+   * under them. None left raises `ValidationError` (`code: "no_sync_ask"`).
    *
-   * Call the endpoint with the stock `openai` package and `syncFetch`.
-   * `GET /evm/chain` is read afresh for `fee_bps`, which the chain can change,
-   * and for `sync_consent_secs`, which a missing value refuses.
+   * Call the endpoint with the stock `openai` package and `syncFetch`. One
+   * `GET /v1/sync/models?model=…`, which carries the deployment afresh for
+   * `fee_bps`, which the chain can change, and for `sync_consent_secs`, which a
+   * missing value refuses.
    */
   async syncEndpoint(model: string, options: SyncEndpointOptions = {}): Promise<SyncEndpoint> {
     const opts = options as Record<string, unknown>;
@@ -1232,11 +1330,25 @@ export class Client {
       const value = own(opts, field) ?? null;
       if (value !== null && !isUsd(value)) parseRate(value, field, 0);
     }
-    const chain = await this.transport.json("GET", "/evm/chain");
-    const ctx = ChainContext.fromWire(chain);
-    const consentSecs = syncConsentSecs(chain);
-    const maxIn = parseCeiling(own(opts, "maxRateIn"), "maxRateIn", ctx.decimals);
-    const maxOut = parseCeiling(own(opts, "maxRateOut"), "maxRateOut", ctx.decimals);
+    // Only this model's rows: an endpoint for another model would sign its id.
+    const listed = (await this.syncModels(model)).filter((entry) => entry.model === model);
+    if (listed.length === 0) {
+      throw new ValidationError(`no provider lists a sync ask for ${JSON.stringify(model)}`, {
+        type: "invalid_request_error",
+        code: "no_sync_ask",
+      });
+    }
+    const { decimals } = listed[0]!.chain;
+    const maxIn = parseCeiling(own(opts, "maxRateIn"), "maxRateIn", decimals);
+    const maxOut = parseCeiling(own(opts, "maxRateOut"), "maxRateOut", decimals);
+    // The coordinator's order: cheapest first, then the lower provider id.
+    const chosen = listed.find(
+      (entry) =>
+        (provider === null || entry.providerId === provider) &&
+        (maxIn === null || parseUsd(entry.rateIn, decimals) <= maxIn) &&
+        (maxOut === null || parseUsd(entry.rateOut, decimals) <= maxOut),
+    );
+    if (chosen !== undefined) return chosen;
     const limits = [
       provider === null ? null : `provider ${provider}`,
       maxIn === null ? null : `maxRateIn ${JSON.stringify(own(opts, "maxRateIn"))}`,
@@ -1244,49 +1356,10 @@ export class Client {
     ]
       .filter((limit) => limit !== null)
       .join(", ");
-    const modelId = await this.modelIdFor(model);
-    const listed: Ask[] = [];
-    for (let offset: number | null = 0; offset !== null; ) {
-      const page = await this.asks({ model: modelId, offset });
-      listed.push(...page.asks.filter((ask) => ask.tier === "sync"));
-      offset = page.nextOffset;
-    }
-    const cost = (ask: Ask): bigint =>
-      parseUsd(ask.rateIn, ctx.decimals) + parseUsd(ask.rateOut, ctx.decimals);
-    const asks = listed.filter(
-      (ask) =>
-        (provider === null || ask.providerId === provider) &&
-        (maxIn === null || parseUsd(ask.rateIn, ctx.decimals) <= maxIn) &&
-        (maxOut === null || parseUsd(ask.rateOut, ctx.decimals) <= maxOut),
-    );
-    asks.sort((a, b) => {
-      const d = cost(a) - cost(b);
-      return d !== 0n ? (d < 0n ? -1 : 1) : a.providerId - b.providerId;
+    throw new ValidationError(`no sync ask for ${JSON.stringify(model)} matches ${limits}`, {
+      type: "invalid_request_error",
+      code: "no_sync_ask",
     });
-    for (const ask of asks) {
-      const { endpoint } = await this.providers(ask.providerId);
-      if (endpoint === null) continue;
-      return {
-        url: endpoint,
-        providerId: ask.providerId,
-        model,
-        modelId,
-        rateIn: ask.rateIn,
-        rateInCached: ask.rateInCached,
-        rateOut: ask.rateOut,
-        chain: ctx,
-        consentSecs,
-      };
-    }
-    throw new ValidationError(
-      listed.length === 0
-        ? `no provider lists a sync ask for ${JSON.stringify(model)}`
-        : asks.length === 0
-          ? `no sync ask for ${JSON.stringify(model)} matches ${limits}`
-          : `no provider with a sync ask for ${JSON.stringify(model)}` +
-            `${limits === "" ? "" : ` matching ${limits}`} lists an endpoint`,
-      { type: "invalid_request_error", code: "no_sync_ask" },
-    );
   }
 
   /**
@@ -1538,7 +1611,7 @@ export class Client {
     // candidate's own ask, pinned to it. With `provider` the probe is pinned
     // too, so the answer is that provider's ask or nothing. An order nothing is
     // within rests at its ceilings.
-    const { rateIn, rateOut, provider } = await this.market({
+    const { rateIn, rateOut, provider, modelId } = await this.market({
       model: arg("model"),
       window,
       provider: arg("provider"),
@@ -1573,6 +1646,8 @@ export class Client {
       unitsOut: arg("unitsOut"),
       customId: arg("customId"),
       ctx,
+      // The probe named the model's id, so sealing reads no catalog.
+      memo: { records: new Map(), modelIds: new Map([[arg("model"), Promise.resolve(modelId)]]) },
     });
     const { jobId, order } = line;
 
@@ -2138,11 +2213,13 @@ export class Client {
     args: MarketArgs,
     maxIn: bigint | null,
     maxOut: bigint | null,
-  ): Promise<MarketCandidate[]> {
+  ): Promise<{ modelId: number; candidates: MarketCandidate[] }> {
     const pinned = args.provider !== undefined && args.provider !== null;
+    // An unknown or disabled name is the door's `404 model_not_found`, raised
+    // by the transport as the `NotFoundError` it is.
     const response = await this.transport.request("POST", "/v1/jobs", {
       json: {
-        model_id: await this.modelIdFor(args.model),
+        model: args.model,
         sla_secs: slaSeconds(args.window),
         units_in: args.unitsIn,
         units_out: args.unitsOut,
@@ -2165,9 +2242,22 @@ export class Client {
     try {
       body = await response.json();
     } catch {
-      // An unreadable body names no candidates.
+      // An unreadable body names no candidates and no model id.
     }
-    return candidatesOf(body);
+    // `asBigInt`, not `Number`: `Number(null)` is `0`, and `0` is exactly the
+    // value this refusal exists to prevent an order from being signed over.
+    const modelId =
+      typeof body === "object" && body !== null
+        ? asBigInt(own(body as Record<string, unknown>, "model_id"))
+        : null;
+    if (modelId === null) {
+      throw new ValidationError(
+        `the coordinator's catalog carries no numeric model_id for ${JSON.stringify(args.model)}, ` +
+          "and an order signs the id rather than the name",
+        { type: "invalid_request_error" },
+      );
+    }
+    return { modelId: Number(modelId), candidates: candidatesOf(body) };
   }
 
   /**
@@ -2184,7 +2274,8 @@ export class Client {
     const pinned = args.provider !== undefined && args.provider !== null;
     let { maxIn, maxOut } = args;
     if (maxIn === null || maxOut === null) {
-      const market = maxIn === null && maxOut === null ? [] : await this.probe(args, null, null);
+      const market =
+        maxIn === null && maxOut === null ? [] : (await this.probe(args, null, null)).candidates;
       const first = market[0];
       if (first === undefined) {
         throw new ValidationError(
@@ -2215,10 +2306,12 @@ export class Client {
    */
   private async market(
     args: MarketArgs,
-  ): Promise<{ rateIn: string; rateOut: string; provider: number | undefined }> {
+  ): Promise<{ rateIn: string; rateOut: string; provider: number | undefined; modelId: number }> {
     const pinned = args.provider !== undefined && args.provider !== null;
-    let candidates = await this.probe(args, args.maxIn, args.maxOut);
-    if (candidates.length === 0) return this.resting(args);
+    const probed = await this.probe(args, args.maxIn, args.maxOut);
+    const { modelId } = probed;
+    let { candidates } = probed;
+    if (candidates.length === 0) return { ...(await this.resting(args)), modelId };
     // Unpinned and confidential: the node's ranking, filtered to what attests. A
     // pinned order is verified once, by `recipientFor`, which refuses rather
     // than substitutes.
@@ -2251,7 +2344,12 @@ export class Client {
         { type: "api_error", statusCode: 402 },
       );
     }
-    return { rateIn: chosen.rate_in, rateOut: chosen.rate_out, provider: chosen.provider_id };
+    return {
+      rateIn: chosen.rate_in,
+      rateOut: chosen.rate_out,
+      provider: chosen.provider_id,
+      modelId,
+    };
   }
 
   /**

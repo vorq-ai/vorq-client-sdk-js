@@ -10,7 +10,17 @@ export interface ModelRecord {
   id: string;
   object: string;
   owned_by?: string;
-  vorq?: { model_id?: string | number; enabled?: boolean; params_schema?: unknown; family?: string };
+  vorq?: {
+    model_id?: string | number;
+    enabled?: boolean;
+    params_schema?: unknown;
+    family?: string;
+    /** The model's limits, each `null` where the catalog states none. */
+    context_length?: number | null;
+    max_output_tokens?: number | null;
+    input_modalities?: string[] | null;
+    supported_parameters?: string[] | null;
+  };
   [key: string]: unknown;
 }
 

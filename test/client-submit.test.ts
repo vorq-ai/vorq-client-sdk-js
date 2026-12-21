@@ -12,6 +12,7 @@ import {
   AuthenticationError,
   EscrowKeyUnverified,
   InsufficientBalance,
+  NotFoundError,
   ValidationError,
   VorqError,
 } from "../src/errors.js";
@@ -343,7 +344,8 @@ describe("recipient selection", () => {
     // The node filters by the ceilings; one that did not is not signed for.
     const unfiltered: Route = [
       /\/v1\/jobs$/,
-      (_n, body) => (isMarketProbe(body) ? json({ candidates: [marketCandidate(1)] }, 402) : null),
+      (_n, body) =>
+        isMarketProbe(body) ? json({ model_id: 7, candidates: [marketCandidate(1)] }, 402) : null,
     ];
     const { client: c, calls } = client([unfiltered, ...baseRoutes()]);
     await expect(
@@ -453,31 +455,72 @@ describe("expiry", () => {
 });
 
 describe("model id", () => {
-  it("resolves a name to the catalog's numeric id", async () => {
-    const { order } = await sealedByASubmit("hi");
-    expect(order.model_id).toBe(7); // MODELS publishes order.model_id = 7 for "m"
+  it("signs the id the probe names for the model", async () => {
+    const { order, calls } = await sealedByASubmit("hi");
+    expect(probes(calls)[0]!.body).toMatchObject({ model: "m" });
+    expect(probes(calls)[0]!.body).not.toHaveProperty("model_id");
+    expect(order.model_id).toBe(7); // the probe answers model_id 7 for "m"
   });
 
   // An order signs the id rather than the name, so a 0 here would post an order
   // against whatever model happens to be first. `null` is the trap worth naming:
-  // it reads as "the catalog has no id", and `Number(null)` is `0`.
-  it.each([{}, { model_id: null }, { model_id: "not-a-number" }, { model_id: true }])(
-    "refuses a name the catalog carries no id for (%o)",
-    async (vorq) => {
+  // it reads as "no id", and `Number(null)` is `0`.
+  it.each([{}, { model_id: null }, { model_id: "not-a-number" }, { model_id: true }, { model_id: 1.5 }])(
+    "refuses a probe answer that carries no numeric model_id (%o)",
+    async (answer) => {
       const { client: c, calls } = client([
-        [/\/auth\/nonce/, () => json({ nonce: "n", chain_id: 84532 })],
-        [/\/auth\/session/, () => json({ token: "t", expires_at: 4102444800 })],
-        [/\/evm\/chain/, () => json(CHAIN)],
-        [/\/v1\/models/, () => json({ data: [{ id: "m", object: "model", vorq }] })],
-        [/\/evm\/providers\/\d+/, () => json({ id: 1, name: null, endpoint: null, box_key: RECIPIENT_PUBLIC })],
-        [/\/v1\/jobs$/, () => json({}, 500)],
+        [/\/v1\/jobs$/, (_n, body) => (isMarketProbe(body) ? json({ ...answer, candidates: [marketCandidate(1)] }, 402) : null)],
+        ...baseRoutes(),
       ]);
       await expect(c.submit({ model: "m", input: "hi", provider: 1 })).rejects.toThrow(
-        /no numeric model_id/,
+        /no numeric model_id for "m"/,
       );
       expect(posts(calls)).toHaveLength(0);
     },
   );
+
+  it("raises the door's 404 model_not_found as the NotFoundError it is", async () => {
+    const { client: c, calls } = client(baseRoutes());
+    const err = await c
+      .submit({ model: "nope", input: "hi", provider: 1, validateParams: false })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NotFoundError);
+    expect(err).toMatchObject({ statusCode: 404, code: "model_not_found" });
+    expect(probes(calls)).toHaveLength(1);
+    expect(posts(calls)).toHaveLength(0);
+  });
+});
+
+describe("the requests a submit makes", () => {
+  const route = (call: Call) => `${call.method} ${new URL(call.url).pathname}`;
+  const accepting: Route = [
+    /\/v1\/jobs$/,
+    (_n, body) =>
+      "container" in (body as Record<string, unknown>)
+        ? json({ job_id: (body as { job_id: string }).job_id, task_cid: "bafy", tx_hash: "0x1" })
+        : json(QUOTE(), 402),
+  ];
+  const ONE_JOB = ["POST /v1/jobs", "GET /evm/providers/1", "POST /v1/jobs", "POST /v1/jobs"];
+
+  it("probe, provider record, quote, post: no catalog read", async () => {
+    const { client: c, calls } = client([...baseRoutes(), accepting]);
+    await c.chainContext();
+    calls.length = 0;
+    await c.submit({ model: "m", input: "hi", validateParams: false });
+    expect(calls.map(route)).toEqual(ONE_JOB);
+  });
+
+  it("two in a row read the chain once and the catalog only for the params check, once", async () => {
+    const { client: c, calls } = client([...baseRoutes(), accepting]);
+    await c.submit({ model: "m", input: "hi" });
+    await c.submit({ model: "m", input: "again" });
+    expect(calls.map(route)).toEqual([
+      "GET /v1/models", // the params schema, cached for five minutes
+      "GET /evm/chain",
+      ...ONE_JOB,
+      ...ONE_JOB,
+    ]);
+  });
 });
 
 describe("the quote", () => {
@@ -839,7 +882,7 @@ describe("no bid named: the market", () => {
     await c.submit({ model: "m", input: "hi" });
     const [probe] = probes(calls);
     expect(probe!.body).toEqual({
-      model_id: 7,
+      model: "m",
       sla_secs: 86400,
       units_in: (probe!.body as { units_in: number }).units_in,
       units_out: (probe!.body as { units_out: number }).units_out,

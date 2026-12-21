@@ -16,6 +16,31 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
+## [0.4.2] — 2026-12-21
+
+### Added
+
+- `client.syncEndpoints()`: every sync endpoint on the network in one request
+  (`GET /v1/sync/models`, every page read), one `SyncEndpoint` per model and provider, models
+  by name and each model's providers cheapest first.
+- `SyncEndpoint` gains the model's `contextLength`, `maxOutputTokens`, `inputModalities` and
+  `supportedParameters`, each `null` where the catalog states none. `ModelRecord.vorq` types
+  the same four fields (`context_length`, `max_output_tokens`, `input_modalities`,
+  `supported_parameters`).
+
+### Changed
+
+- `client.syncEndpoint(model, options)` makes one request, `GET /v1/sync/models?model=…`, in
+  place of four (`/evm/chain`, the model list, the asks and the provider record). The
+  signature, the options and the ranking are unchanged. The coordinator answers only asks whose
+  provider lists an endpoint, so the `no_sync_ask` refusal "… lists an endpoint" is gone: a
+  model with no such ask raises "no provider lists a sync ask for …".
+- `submit`'s market probe names the model by name, and the coordinator answers its numeric
+  `model_id` with the candidates; the order signs that id. A submission no longer reads
+  the model list for the model's id: probe, provider record, quote and post (the params check
+  reads the catalog once, cached five minutes; `validateParams: false` skips it). An unknown or disabled name raises `NotFoundError`
+  (`model_not_found`); a probe answer without a numeric `model_id` raises `ValidationError`.
+
 ## [0.4.1] — 2026-12-03
 
 ### Added

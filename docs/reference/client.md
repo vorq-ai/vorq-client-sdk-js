@@ -47,7 +47,7 @@ public read (models, chain and market data, jobs and their results). Giving both
 | `submit(args)` | Submit a job. See [Submit](./submit.md). |
 | `job(jobId)` | A `JobHandle` for a stored id, no network call. See [Jobs and results](./jobs-and-results.md). |
 | `balance()`, `deposit(amount)`, `requestWithdrawCall()`, `withdrawCall(owner)` | See [The prepaid balance](#the-prepaid-balance). |
-| `chainContext()`, `asks()`, `jobs()`, `jobsSummary()`, `evmJob()`, `providers()`, `allowlist()`, `escrowKey()` | See [Chain and market reads](./chain-and-market.md). |
+| `chainContext()`, `asks()`, `jobs()`, `jobsSummary()`, `evmJob()`, `providers()`, `syncEndpoint()`, `syncEndpoints()`, `allowlist()`, `escrowKey()` | See [Chain and market reads](./chain-and-market.md). |
 | `uploadFile()`, `file()`, `fileContent()` | See [Files](#files). |
 | `fetchBlob(cid)` | See [Reading result bytes](#reading-result-bytes). |
 | `json()`, `request()` | See [Low-level requests](#low-level-requests). |

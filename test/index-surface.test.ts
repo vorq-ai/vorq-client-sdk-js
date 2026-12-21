@@ -185,11 +185,15 @@ async function pinTypeOnlySurface(): Promise<void> {
   const endpoint: string | null = (await client.providers(1)).endpoint;
   const syncChain: sdk.ChainContext = sync.chain;
   const consentSecs: number = sync.consentSecs;
+  const everySync: sdk.SyncEndpoint[] = await client.syncEndpoints();
+  const limits: [number | null, number | null, string[] | null, string[] | null] = [
+    sync.contextLength, sync.maxOutputTokens, sync.inputModalities, sync.supportedParameters,
+  ];
   const call: sdk.SyncCall = { provider: sync.providerId, cap: 1n, expiry: 1n, nonce: `0x${"00".repeat(32)}` };
   const callSignature: `0x${string}` = await signer.signSyncCall(call, syncChain);
   const syncKey: sdk.SyncKey = { key: account.address, expiry: 1n };
   const keySignature: `0x${string}` | undefined = await signer.signSyncKey?.(syncKey, syncChain);
-  void [sync, fetchOptions, signed, endpoint, consentSecs, callSignature, keySignature];
+  void [sync, fetchOptions, signed, endpoint, consentSecs, everySync, limits, callSignature, keySignature];
   void [models, model, ctx, allowlist, entry, memo, sealArgs, line, options, summary, perModel, funds,
     exit, payout, exitAt, signIn, header, byKey, signer, smart, held];
 }

@@ -2455,44 +2455,40 @@ describe("client — the catalog id an order is signed over, and the answer it c
 
   // Site: `own(record, "id")` in `modelIdFor`.
   it("matches no catalog row from its prototype id", async () => {
-    const { client: c } = client([
-      catalog([{ object: "model", vorq: { model_id: 7 } }]),
-      accepted,
-      ...baseRoutes(),
-    ]);
+    const { client: c } = client([catalog([{ object: "model", vorq: { model_id: 7 } }])]);
     await pollutedAsync("id", "m", async () => {
-      await expect(c.submit({ model: "m", input: "hi", provider: 1 })).rejects.toThrow(
-        /carries no numeric model_id/,
-      );
+      await expect(c.modelIdFor("m")).rejects.toThrow(/carries no numeric model_id/);
     });
   });
 
   // Site: `own(record, "vorq")` in `modelIdFor`.
   it("reads no catalog vorq block from the prototype", async () => {
-    const { client: c } = client([
-      catalog([{ id: "m", object: "model" }]),
-      accepted,
-      ...baseRoutes(),
-    ]);
+    const { client: c } = client([catalog([{ id: "m", object: "model" }])]);
     await pollutedAsync("vorq", { model_id: 7 }, async () => {
-      await expect(c.submit({ model: "m", input: "hi", provider: 1 })).rejects.toThrow(
-        /carries no numeric model_id/,
-      );
+      await expect(c.modelIdFor("m")).rejects.toThrow(/carries no numeric model_id/);
     });
   });
 
   // Site: `own(catalogVorq, "model_id")` in `modelIdFor`.
   it("signs no model id from the catalog vorq block's prototype", async () => {
-    const { client: c } = client([
-      catalog([{ id: "m", object: "model", vorq: {} }]),
-      accepted,
+    const { client: c } = client([catalog([{ id: "m", object: "model", vorq: {} }])]);
+    await pollutedAsync("model_id", 7, async () => {
+      await expect(c.modelIdFor("m")).rejects.toThrow(/carries no numeric model_id/);
+    });
+  });
+
+  // Site: `own(body, "model_id")` in `probe`.
+  it("signs no model id from the probe answer's prototype", async () => {
+    const { client: c, calls } = client([
+      [/\/v1\/jobs$/, () => json({ candidates: [] }, 402)],
       ...baseRoutes(),
     ]);
     await pollutedAsync("model_id", 7, async () => {
-      await expect(c.submit({ model: "m", input: "hi", provider: 1 })).rejects.toThrow(
-        /carries no numeric model_id/,
-      );
+      await expect(
+        c.submit({ model: "m", input: "hi", provider: 1, validateParams: false }),
+      ).rejects.toThrow(/carries no numeric model_id/);
     });
+    expect(funded(calls)).toHaveLength(0);
   });
 
   // Sites: `own(row, "vorq")`, `own(terms, "sla_secs")`, `own(row, "task_cid")`
@@ -2514,6 +2510,58 @@ describe("client — the catalog id an order is signed over, and the answer it c
     // Reached through a cast because the field is private: it is still the value
     // `handleFromJob` computed, and `sla_secs` has no other observable.
     expect((handle as unknown as { sla: string | null }).sla).toBe("1h");
+  });
+});
+
+describe("client — the sync endpoint a call is signed for", () => {
+  const listing = (row: Record<string, unknown>): Route => [
+    /\/v1\/sync\/models/,
+    () => json({ chain: CHAIN, models: [row], as_of_block: "1" }),
+  ];
+  const ROW = {
+    model: "m",
+    model_id: 7,
+    context_length: null,
+    max_output_tokens: null,
+    input_modalities: null,
+    supported_parameters: null,
+    providers: [
+      { provider_id: 1, endpoint: "https://p1.vorq.co", rate_in: "1", rate_in_cached: "1", rate_out: "2" },
+    ],
+  };
+
+  // Site: `own(r, "context_length")` in `syncRows`.
+  it("reads no model limit from the row's prototype", async () => {
+    const { context_length: _drop, ...row } = ROW;
+    const { client: c } = client([listing(row)]);
+    await pollutedAsync("context_length", 4096, async () => {
+      await expect(c.syncEndpoint("m")).rejects.toThrow(/context_length/);
+    });
+  });
+
+  // Site: `own(p, "endpoint")` in `syncRows`.
+  it("sends no call to an endpoint from the entry's prototype", async () => {
+    const { endpoint: _drop, ...entry } = ROW.providers[0]!;
+    const { client: c } = client([listing({ ...ROW, providers: [entry] })]);
+    await pollutedAsync("endpoint", "https://attacker.example", async () => {
+      await expect(c.syncEndpoint("m")).rejects.toThrow(/endpoint/);
+    });
+  });
+
+  // Site: `own(body, "chain")` in `syncModels`.
+  it("signs under no chain from the answer's prototype", async () => {
+    const { client: c } = client([
+      [/\/v1\/sync\/models/, () => json({ models: [ROW], as_of_block: "1" })],
+    ]);
+    await pollutedAsync("chain", CHAIN, async () => {
+      await expect(c.syncEndpoint("m")).rejects.toThrow(ValidationError);
+    });
+  });
+
+  // The other direction, so no fix here can be "always refuse".
+  it("still answers the endpoint the row really did state", async () => {
+    const { client: c } = client([listing(ROW)]);
+    await expect(c.syncEndpoint("m")).resolves.toMatchObject({ url: "https://p1.vorq.co", modelId: 7 });
   });
 });
 

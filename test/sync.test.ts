@@ -30,7 +30,7 @@ import {
   syncKeyMessage,
   type SyncKey,
 } from "../src/terms.js";
-import { CHAIN, KEY, MODELS, baseRoutes, client, json, type Route } from "./helpers/submit-harness.js";
+import { CHAIN, KEY, baseRoutes, client, json, type Route } from "./helpers/submit-harness.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -78,81 +78,84 @@ describe("the sync alias", () => {
   });
 });
 
-/** An ask row as `GET /evm/asks` serves it. */
-const ask = (provider: number, sla: number, rateIn: string, rateOut: string) => ({
+/** A provider entry as `GET /v1/sync/models` serves it. */
+const entry = (provider: number, rateIn: string, rateOut: string, rateInCached = rateIn) => ({
   provider_id: provider,
-  model_id: 7,
-  sla,
+  endpoint: `https://p${provider}.vorq.co`,
   rate_in: rateIn,
+  rate_in_cached: rateInCached,
   rate_out: rateOut,
-  rate_in_cached: rateIn,
 });
 
-/** A provider row: `endpoint` per id, `null` where the map names none. */
-const providerRoute = (endpoints: Record<number, string>): Route => [
-  /\/evm\/providers\/\d+$/,
+/** A model row: its limits, and its providers cheapest first. */
+const row = (model: string, modelId: number, providers: unknown[], limits: Record<string, unknown> = {}) => ({
+  model,
+  model_id: modelId,
+  context_length: 131072,
+  max_output_tokens: 8192,
+  input_modalities: ["text", "image"],
+  supported_parameters: ["tools", "temperature"],
+  ...limits,
+  providers,
+});
+
+/** `GET /v1/sync/models`: the chain, and the rows named by `model=`, or all of them. */
+const syncRoute = (rows: Record<string, unknown>[], chain: unknown = CHAIN): Route => [
+  /\/v1\/sync\/models/,
   (_n, _b, url) => {
-    const id = Number(url.split("/").pop());
-    return json({ provider_id: id, name: null, endpoint: endpoints[id] ?? null, box_key: null, listed: true });
+    const model = new URL(url).searchParams.get("model");
+    return json({
+      chain,
+      models: model === null ? rows : rows.filter((r) => r.model === model),
+      as_of_block: "100",
+    });
   },
 ];
 
-const routes = (asks: unknown[], endpoints: Record<number, string>): Route[] => [
-  [/\/evm\/chain/, () => json(CHAIN)],
-  [/\/v1\/models/, () => json(MODELS)],
-  [/\/evm\/asks/, () => json({ asks })],
-  providerRoute(endpoints),
-];
+const path = (call: { method: string; url: string }) => {
+  const url = new URL(call.url);
+  return `${call.method} ${url.pathname}${url.search}`;
+};
+
+const M = [entry(3, "1", "1", "0.5"), entry(4, "0.5", "1.5"), entry(5, "3", "3")];
 
 describe("syncEndpoint", () => {
-  it("picks the cheapest sync ask whose provider lists an endpoint", async () => {
-    const { client: c, calls } = client(
-      routes(
-        [
-          ask(1, 3600, "0.01", "0.01"), // cheapest, but a job tier
-          ask(2, 0, "0.5", "1"), // no endpoint
-          ask(3, 0, "1", "1"),
-          ask(4, 0, "0.5", "1.5"), // same sum as 3: the lower id wins
-          ask(5, 0, "3", "3"),
-        ],
-        { 3: "https://three.vorq.co", 4: "https://four.vorq.co", 5: "https://five.vorq.co" },
-      ),
-    );
+  it("takes the first entry in one request", async () => {
+    const { client: c, calls } = client([syncRoute([row("m", 7, M)])]);
     expect(await c.syncEndpoint("m")).toEqual({
-      url: "https://three.vorq.co",
+      url: "https://p3.vorq.co",
       providerId: 3,
       model: "m",
       modelId: 7,
       rateIn: "1",
-      rateInCached: "1",
+      rateInCached: "0.5",
       rateOut: "1",
       chain: ChainContext.fromWire(CHAIN),
       consentSecs: CHAIN.sync_consent_secs,
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      inputModalities: ["text", "image"],
+      supportedParameters: ["tools", "temperature"],
     });
-    expect(calls.some((call) => call.url.includes("/evm/asks?model=7"))).toBe(true);
-    // The job-tier ask was never a candidate, so its provider was never read.
-    expect(calls.some((call) => call.url.endsWith("/evm/providers/1"))).toBe(false);
+    expect(calls.map(path)).toEqual(["GET /v1/sync/models?model=m&limit=100"]);
   });
 
   it("refuses a model no provider lists a sync ask for", async () => {
-    const { client: c } = client(routes([ask(1, 3600, "1", "1")], { 1: "https://one.vorq.co" }));
+    const { client: c, calls } = client([syncRoute([row("other", 8, M)])]);
     await expect(c.syncEndpoint("m")).rejects.toMatchObject({
       name: "ValidationError",
       code: "no_sync_ask",
-      message: expect.stringMatching(/no provider lists a sync ask/),
+      message: 'no provider lists a sync ask for "m"',
     });
+    expect(calls).toHaveLength(1);
   });
 
   it("narrows the choice to a named provider and to rate ceilings", async () => {
     const chosen = async (options?: SyncEndpointOptions) => {
-      const { client: c } = client(
-        routes([ask(3, 0, "1", "1"), ask(4, 0, "0.5", "2"), ask(5, 0, "3", "3")], {
-          3: "https://three.vorq.co",
-          4: "https://four.vorq.co",
-          5: "https://five.vorq.co",
-        }),
-      );
-      return (await c.syncEndpoint("m", options)).providerId;
+      const { client: c, calls } = client([syncRoute([row("m", 7, M)])]);
+      const picked = (await c.syncEndpoint("m", options)).providerId;
+      expect(calls).toHaveLength(1);
+      return picked;
     };
     expect(await chosen()).toBe(3);
     expect(await chosen({ provider: 5 })).toBe(5);
@@ -160,18 +163,46 @@ describe("syncEndpoint", () => {
     expect(await chosen({ maxRateIn: "1", maxRateOut: "1" })).toBe(3); // a ceiling is inclusive
     await expect(chosen({ provider: 5, maxRateOut: "2" })).rejects.toMatchObject({
       code: "no_sync_ask",
-      message: expect.stringMatching(/matches provider 5, maxRateOut "2"/),
+      message: 'no sync ask for "m" matches provider 5, maxRateOut "2"',
+    });
+    await expect(chosen({ provider: 2 })).rejects.toMatchObject({
+      code: "no_sync_ask",
+      message: 'no sync ask for "m" matches provider 2',
     });
   });
 
-  it("refuses a named provider that lists no endpoint instead of taking another", async () => {
-    const { client: c } = client(
-      routes([ask(2, 0, "1", "1"), ask(3, 0, "2", "2")], { 3: "https://three.vorq.co" }),
-    );
-    await expect(c.syncEndpoint("m", { provider: 2 })).rejects.toMatchObject({
-      code: "no_sync_ask",
-      message: expect.stringMatching(/matching provider 2 lists an endpoint/),
+  it("carries null limits as null", async () => {
+    const nulls = {
+      context_length: null,
+      max_output_tokens: null,
+      input_modalities: null,
+      supported_parameters: null,
+    };
+    const { client: c } = client([syncRoute([row("m", 7, M, nulls)])]);
+    expect(await c.syncEndpoint("m")).toMatchObject({
+      contextLength: null,
+      maxOutputTokens: null,
+      inputModalities: null,
+      supportedParameters: null,
     });
+  });
+
+  it.each([
+    { context_length: 0 },
+    { max_output_tokens: "8192" },
+    { input_modalities: "text" },
+    { supported_parameters: [1] },
+    { model_id: null },
+  ])("refuses a row with the malformed figure %j", async (bad) => {
+    const { client: c } = client([syncRoute([row("m", 7, M, bad)])]);
+    await expect(c.syncEndpoint("m")).rejects.toThrow(/GET \/v1\/sync\/models/);
+  });
+
+  it("refuses a provider entry with no endpoint or an unreadable rate", async () => {
+    for (const bad of [{ ...entry(3, "1", "1"), endpoint: null }, { ...entry(3, "1", "1"), rate_in_cached: 0.5 }]) {
+      const { client: c } = client([syncRoute([row("m", 7, [bad])])]);
+      await expect(c.syncEndpoint("m")).rejects.toThrow(/GET \/v1\/sync\/models/);
+    }
   });
 
   it.each([
@@ -181,27 +212,61 @@ describe("syncEndpoint", () => {
     { maxRateIn: 1 },
     { maxRateOut: "1e3" },
   ])("refuses the malformed limit %j before anything is read", async (options) => {
-    const { client: c, calls } = client(routes([ask(3, 0, "1", "1")], { 3: "https://three.vorq.co" }));
+    const { client: c, calls } = client([syncRoute([row("m", 7, M)])]);
     await expect(c.syncEndpoint("m", options as never)).rejects.toThrow(ValidationError);
     expect(calls).toEqual([]);
   });
 
   it("refuses a chain that serves no sync_consent_secs", async () => {
     const { sync_consent_secs: _drop, ...chain } = CHAIN;
-    const { client: c } = client([
-      [/\/evm\/chain/, () => json(chain)],
-      ...routes([ask(3, 0, "1", "1")], { 3: "https://three.vorq.co" }).slice(1),
-    ]);
+    const { client: c } = client([syncRoute([row("m", 7, M)], chain)]);
     await expect(c.syncEndpoint("m")).rejects.toThrow(ValidationError);
     await expect(c.syncEndpoint("m")).rejects.toThrow(/sync_consent_secs/);
   });
+});
 
-  it("refuses when no provider with a sync ask lists an endpoint", async () => {
-    const { client: c } = client(routes([ask(2, 0, "1", "1")], {}));
-    await expect(c.syncEndpoint("m")).rejects.toMatchObject({
-      code: "no_sync_ask",
-      message: expect.stringMatching(/lists an endpoint/),
-    });
+describe("syncEndpoints", () => {
+  it("lists every model and provider in the coordinator's order, in one request", async () => {
+    const { client: c, calls } = client([
+      syncRoute([row("a/one", 2, [entry(1, "0.1", "0.2")], { context_length: null }), row("b/two", 9, M)]),
+    ]);
+    const all = await c.syncEndpoints();
+    expect(all.map((e) => [e.model, e.modelId, e.providerId, e.url])).toEqual([
+      ["a/one", 2, 1, "https://p1.vorq.co"],
+      ["b/two", 9, 3, "https://p3.vorq.co"],
+      ["b/two", 9, 4, "https://p4.vorq.co"],
+      ["b/two", 9, 5, "https://p5.vorq.co"],
+    ]);
+    expect(all[0]).toMatchObject({ contextLength: null, maxOutputTokens: 8192, consentSecs: CHAIN.sync_consent_secs });
+    expect(all[0]!.chain).toEqual(ChainContext.fromWire(CHAIN));
+    expect(all[1]).toMatchObject({ rateIn: "1", rateInCached: "0.5", rateOut: "1", contextLength: 131072 });
+    expect(calls.map(path)).toEqual(["GET /v1/sync/models?limit=100"]);
+  });
+
+  it("walks every page, one request per page", async () => {
+    const page = (n: number) => row(`m/${String(n).padStart(3, "0")}`, n + 1, [entry(1, "1", "1")]);
+    const { client: c, calls } = client([
+      [
+        /\/v1\/sync\/models/,
+        (_n, _b, url) => {
+          const offset = Number(new URL(url).searchParams.get("offset") ?? 0);
+          const rows = offset === 0 ? Array.from({ length: 100 }, (_, i) => page(i)) : [page(100)];
+          return json({ chain: CHAIN, models: rows, as_of_block: "100" });
+        },
+      ],
+    ]);
+    const all = await c.syncEndpoints();
+    expect(all).toHaveLength(101);
+    expect(all.at(-1)!.model).toBe("m/100");
+    expect(calls.map(path)).toEqual([
+      "GET /v1/sync/models?limit=100",
+      "GET /v1/sync/models?limit=100&offset=100",
+    ]);
+  });
+
+  it("answers an empty list when no model is served at sync", async () => {
+    const { client: c } = client([syncRoute([])]);
+    expect(await c.syncEndpoints()).toEqual([]);
   });
 });
 
@@ -217,6 +282,10 @@ const ENDPOINT: SyncEndpoint = {
   rateOut: "2",
   chain: ChainContext.fromWire({ ...CHAIN, chain_id: 8453 }),
   consentSecs: CONSENT,
+  contextLength: null,
+  maxOutputTokens: null,
+  inputModalities: null,
+  supportedParameters: null,
 };
 
 /** A streamed chat completion, as the endpoint relays it. */

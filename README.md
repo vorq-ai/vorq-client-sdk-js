@@ -27,7 +27,8 @@ you hold. The coordinator sees routing terms and ciphertext, never a prompt or a
 - Sealed batches (`client.batches`).
 - `sealingFetch`: use the stock `openai` package's Responses API over the sealed flow.
 - `client.syncEndpoint(model)` + `syncFetch`: stream `chat.completions` from a provider's
-  sync endpoint with the stock `openai` package, signed by the wallet.
+  sync endpoint with the stock `openai` package, signed by the wallet. `client.syncEndpoints()`
+  lists every sync endpoint with each model's limits, in one request.
 - ESM-only, TypeScript types included; one implementation for Node ≥ 22 and modern browsers.
 
 ## Installation

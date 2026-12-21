@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { VorqError } from "../src/errors.js";
 import { PAGE_DEFAULT_LIMIT, pageAgain, pageRows, readPage, walkListing } from "../src/paging.js";
-import { QUOTE, baseRoutes, client, clientWithFetch, json } from "./helpers/submit-harness.js";
+import { clientWithFetch, json } from "./helpers/submit-harness.js";
 
 const withHeaders = (headers: Record<string, string>): Response =>
   new Response("{}", { headers });
@@ -428,49 +428,23 @@ describe("models.list walks the catalog", () => {
     expect(asked).toEqual([String(PAGE_DEFAULT_LIMIT)]);
   });
 
-  it("resolves a model that lives past page one, end to end through submit", async () => {
-    // The bug as a user meets it. `m` is the 101st model; before the walk this
-    // submission died at `modelIdFor` with "the catalog carries no numeric
-    // model_id for \"m\"" — an error naming the caller's model rather than the
-    // client's short read. Breaks back to that refusal if the walk is removed.
-    const { client: c, calls } = client([
-      [
-        // Answered by `offset`, never by hit count. `submit` reads the catalog
-        // twice (once for `paramsSchema`, once for `modelIdFor`), so a route
-        // handing page two to the second *request* would let two single-page
-        // reads impersonate one two-page walk — and this test would pass with
-        // the paging deleted. Verified: it did, until this changed.
-        /\/v1\/models/,
-        (_n, _body, url) =>
-          json(
-            {
-              object: "list",
-              data:
-                new URL(url).searchParams.get("offset") === null
-                  ? fillers(PAGE_DEFAULT_LIMIT)
-                  : [LATE_MODEL],
-            },
-            200,
-            WHOLE,
-          ),
-      ],
-      ...baseRoutes(),
-      [
-        /\/v1\/jobs$/,
-        (n, body) => {
-          const { job_id } = body as { job_id: string };
-          return n === 1
-            ? json(QUOTE(), 402)
-            : json({ job_id, task_cid: "bafy", tx_hash: "0x1" });
-        },
-      ],
-    ]);
-    const handle = await c.submit({ model: "m", input: "hello", provider: 1 });
-    expect(handle.id).toMatch(/^0x[0-9a-f]{64}$/);
-    // The order signed the id from page two, not a zero and not page one's.
-    const posted = calls.find((call) => call.method === "POST" && call.url.endsWith("/v1/jobs"))!;
-    expect((posted.body as { model_id: number }).model_id).toBe(7);
-    expect(calls.filter((call) => call.url.includes("/v1/models")).length).toBeGreaterThan(1);
+  it("resolves a model that lives past page one through modelIdFor", async () => {
+    // The batch planner resolves names here. `m` is the 101st model; before the
+    // walk this died with "the catalog carries no numeric model_id for \"m\"" —
+    // an error naming the caller's model rather than the client's short read.
+    // Breaks back to that refusal if the walk is removed.
+    const asked: (string | null)[] = [];
+    const c = clientWithFetch((url) => {
+      const offset = new URL(url).searchParams.get("offset");
+      asked.push(offset);
+      return json(
+        { object: "list", data: offset === null ? fillers(PAGE_DEFAULT_LIMIT) : [LATE_MODEL] },
+        200,
+        WHOLE,
+      );
+    });
+    expect(await c.modelIdFor("m")).toBe(7);
+    expect(asked).toEqual([null, "100"]);
   });
 
   it("never caches a partial catalog, even for the walk that failed", async () => {
