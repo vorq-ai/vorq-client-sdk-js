@@ -14,16 +14,15 @@ import { describe, expect, it } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { MEDIA_UNITS } from "../src/media-units.js";
 import { resolveAspectRatio } from "../src/media.js";
+import { syncUnitsIn } from "../src/openai-compat.js";
 import { declareUnits } from "../src/units.js";
 
-const cases = (
-  JSON.parse(
-    readFileSync(
-      join(resolve(import.meta.dirname, ".."), "test", "vectors", "media-units-v1.json"),
-      "utf8",
-    ),
-  ) as { cases: any[] }
-).cases;
+const { cases, sync_cases: syncCases } = JSON.parse(
+  readFileSync(
+    join(resolve(import.meta.dirname, ".."), "test", "vectors", "media-units-v1.json"),
+    "utf8",
+  ),
+) as { cases: any[]; sync_cases: any[] };
 
 const ref = (width: number, height: number, extra: Record<string, unknown> = {}) => ({
   b64: "AA==",
@@ -61,6 +60,38 @@ describe("the shared cases", () => {
   });
 });
 
+describe("the shared sync cases", () => {
+  it.each(syncCases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
+    // The body exactly as sent: its UTF-8 bytes are what the call is priced from.
+    const body = new TextEncoder().encode(c.body);
+    expect(syncUnitsIn(body, JSON.parse(c.body)), c.why).toBe(c.units_in);
+  });
+
+  it("has not quietly shrunk", () => {
+    const names = new Set(syncCases.map((c) => c.name));
+    for (const required of [
+      "an-inline-image-is-not-bytes",
+      "an-image-by-url-keeps-its-bytes",
+      "only-the-chat-spelling-comes-off",
+      "every-user-message-is-read",
+      "an-image-in-a-tool-message-stays-bytes",
+      "an-image-in-an-assistant-message-stays-bytes",
+      "an-image-part-in-a-tool-definition-stays-bytes",
+      "an-image-part-nested-in-a-part-stays-bytes",
+      "a-message-typed-as-an-image-stays-bytes",
+      "a-data-url-in-text-stays-bytes",
+      "a-data-url-outside-the-reference-stays-bytes",
+      "a-data-url-that-is-not-base64-stays-bytes",
+      "a-data-url-of-another-type-stays-bytes",
+      "an-escaped-body-pays-for-its-escapes",
+      "bytes-are-counted-not-characters",
+      "a-body-with-no-image-is-its-bytes",
+    ]) {
+      expect(names, required).toContain(required);
+    }
+  });
+});
+
 describe("images in a text request", () => {
   const url = { type: "image_url", image_url: { url: "https://example.com/a.png" } };
   const chat = (...parts: unknown[]) => ({
@@ -72,6 +103,14 @@ describe("images in a text request", () => {
     const bare = declareUnits(chat({ type: "text", text: "x" })).unitsIn;
     const one = declareUnits(chat({ type: "text", text: "x" }, url)).unitsIn;
     expect(one - bare - JSON.stringify(url).length - 1).toBe(MEDIA_UNITS.textImages.units_each);
+  });
+
+  it("counts a job's inline image data as bytes too", () => {
+    // The sync count takes inline data off; a job's does not.
+    const inline = { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } };
+    const bare = declareUnits(chat({ type: "text", text: "x" })).unitsIn;
+    const one = declareUnits(chat({ type: "text", text: "x" }, inline)).unitsIn;
+    expect(one - bare - JSON.stringify(inline).length - 1).toBe(MEDIA_UNITS.textImages.units_each);
   });
 
   it.each([...MEDIA_UNITS.textImages.refused_types])("refuses a %s part", (kind) => {

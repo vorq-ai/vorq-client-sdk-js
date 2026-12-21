@@ -18,7 +18,8 @@
     "Explicit width/height always win over a resolution tier — the legacy spelling stays first-class and its numbers must not move.",
     "duration accepts a whole number or its decimal string ('5' and 5 are the same request): a string is ASCII digits only, so '7.5', '1e1', '+5' and ' 5 ' are not durations, and a fractional number is cut to its whole seconds. duration_secs is the canonical spelling and wins when both are present; a null one is an absent one. A client refuses what is not a duration before signing; a provider handed one prices the default.",
     "duration 'auto' asks the model to choose the clip's length. It is priced at defaults.auto_duration_secs, a cap: the provider settles the seconds actually delivered, and hands back a job whose cap does not cover the longest clip its backend might choose.",
-    "units_out is always a CAP. The provider reads the delivered output's own header and settles min(cap, delivered pixels x delivered seconds), labelling the result with what was delivered rather than what was priced."
+    "units_out is always a CAP. The provider reads the delivered output's own header and settles min(cap, delivered pixels x delivered seconds), labelling the result with what was delivered rather than what was priced.",
+    "A sync call is priced from its body in the clear, and an inline image's bytes are not its cost. A sync call's units_in is the body's bytes as sent, plus text_images.units_each for every image part at any depth, minus the length of the inline data of the image parts a user message carries. The parts whose data comes off are only those that are themselves elements of the content list of an element of the body's messages whose role is user, and whose type is image_url with an object as their image_url member: the one place and the one spelling a chat backend decodes an image from. Such a part's inline data is that object's url, and only when the whole string matches text_images.inline_data: an ASCII base64 data URL of an image type, so its characters are its bytes. Everything else stays counted as bytes: an image by URL, any other spelling of an image part (input_image, or a string as image_url), and an image-typed object anywhere else (a tool definition, a response format, a tool call's arguments, a tool or assistant message, a part nested inside another), because a backend may render those into the prompt as text and the count is what bounds its input. The image is paid for by units_each, a ceiling on its prompt tokens (measured 2026-12-21 on every sync model: at most 16,652 for one image of any size, and the same for a 4 KB file as for a 1.77 MB file of the same pixels); counting its base64 as well reserved about a token a byte for data no backend reads as text (one inline image took a call's units_in from 106,471 to 397,886 while its prompt tokens went from 30,036 to 33,713). The endpoint counts the same way before its hold, so the cap a client signs is the lock; an endpoint refuses an image part sent to a model that does not take images, because nothing would then bound what the data costs. This is the sync count only. A job's units_in stays the canonical bytes plus units_each per image, inline data included: the provider's floor before the claim sees the length of an encrypted payload and cannot tell image data from text. sync_cases carries bodies exactly as sent and the units_in every implementation must derive."
   ],
   "defaults": {
     "dim": 1024,
@@ -50,7 +51,8 @@
   "text_images": {
     "units_each": 32768,
     "types": ["image_url", "input_image"],
-    "refused_types": ["input_audio", "audio_url", "video_url", "input_video", "file", "input_file"]
+    "refused_types": ["input_audio", "audio_url", "video_url", "input_video", "file", "input_file"],
+    "inline_data": "data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]*={0,2}"
   },
   "frames": {
     "21:9": { "480p": [976, 416], "720p": [1472, 632], "1080p": [2200, 944], "4k": [4400, 1888] },
@@ -577,6 +579,104 @@
       },
       "units_in": 921600,
       "units_out": 1639680
+    }
+  ],
+  "sync_cases": [
+    {
+      "name": "an-inline-image-is-not-bytes",
+      "why": "The case this rule exists for: the image's base64 leaves the count and the image ceiling pays for it. The body's other bytes stay.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":64}",
+      "units_in": 32929
+    },
+    {
+      "name": "an-image-by-url-keeps-its-bytes",
+      "why": "A URL is not inline data, so nothing comes off: bytes plus one image ceiling, as before.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/cat.png\"}}]}],\"max_tokens\":64}",
+      "units_in": 32956
+    },
+    {
+      "name": "only-the-chat-spelling-comes-off",
+      "why": "A chat backend decodes an image from one spelling: a part whose type is image_url, with the data URL as the url of its image_url object. The other spellings are still counted as images, since they are image-typed, but they keep their bytes: measured 2026-12-21, one host drops them and the other refuses them, and nothing says the next host will not read them as text.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"},{\"type\":\"input_image\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}},{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}]}",
+      "units_in": 131652
+    },
+    {
+      "name": "every-user-message-is-read",
+      "why": "A conversation keeps its earlier images, so each user message's image parts come off, not only the last one's.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]},{\"role\":\"assistant\",\"content\":\"a pixel\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"and this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":16}",
+      "units_in": 65806
+    },
+    {
+      "name": "an-image-in-a-tool-message-stays-bytes",
+      "why": "Only a user message's content is where a backend is known to decode an image. A tool message's content list may be rendered into the prompt as text, so its image part is counted as an image and keeps its bytes.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":\"look\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":16}",
+      "units_in": 33061
+    },
+    {
+      "name": "an-image-in-an-assistant-message-stays-bytes",
+      "why": "The same for an assistant turn: counted as an image, bytes kept.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":\"look\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":16}",
+      "units_in": 33046
+    },
+    {
+      "name": "an-image-part-in-a-tool-definition-stays-bytes",
+      "why": "The hole a walk over every object would open: a tool definition is rendered into the prompt as text, so an image-typed object placed in one would take megabytes off the count that the backend then reads token by token. It is counted as an image and keeps its bytes.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}}}}}],\"max_tokens\":16}",
+      "units_in": 33115
+    },
+    {
+      "name": "an-image-part-nested-in-a-part-stays-bytes",
+      "why": "The part must itself be an element of the content list. One nested inside another part, or inside a list in the list, is not where an image is decoded from.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\",\"extra\":{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}},[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]]}],\"max_tokens\":16}",
+      "units_in": 65975
+    },
+    {
+      "name": "a-message-typed-as-an-image-stays-bytes",
+      "why": "The message is not a part of its own content. A user message that carries type and image_url itself is counted as an image and keeps its bytes.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}],\"max_tokens\":16}",
+      "units_in": 33009
+    },
+    {
+      "name": "a-data-url-in-text-stays-bytes",
+      "why": "Only an image part's own reference is inline data. The same string in a text part is text the backend reads token by token, so it stays counted, and with no image part there is no ceiling to add.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}]}],\"max_tokens\":8}",
+      "units_in": 221
+    },
+    {
+      "name": "a-data-url-outside-the-reference-stays-bytes",
+      "why": "The reference is image_url.url and nothing else. A data URL under any other key of an image part is not what the backend decodes, so it stays counted.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\",\"detail\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"},\"note\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}]}],\"max_tokens\":8}",
+      "units_in": 33172
+    },
+    {
+      "name": "a-data-url-that-is-not-base64-stays-bytes",
+      "why": "The pattern is base64 only: its alphabet is ASCII, so characters are bytes on every platform. A percent-encoded data URL does not match and stays counted.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E\"}}]}],\"max_tokens\":8}",
+      "units_in": 32959
+    },
+    {
+      "name": "a-data-url-of-another-type-stays-bytes",
+      "why": "Only an image media type matches. Anything else in an image part's reference stays counted as bytes.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:application/pdf;base64,JVBERi0xLjQK\"}}]}],\"max_tokens\":8}",
+      "units_in": 32929
+    },
+    {
+      "name": "an-escaped-body-pays-for-its-escapes",
+      "why": "What comes off is the reference's length as parsed, and the body's length is its bytes as sent. A serializer that writes each slash as an escape sends more bytes than the string holds, and the difference stays counted: both sides parse the same bytes, so both get the same number.",
+      "body": "{\"model\":\"org\\/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image\\/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":8}",
+      "units_in": 32891
+    },
+    {
+      "name": "bytes-are-counted-not-characters",
+      "why": "The body's length is its UTF-8 bytes. Text outside the ASCII range is more bytes than characters, and the inline data that comes off is ASCII, so its characters are its bytes.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"qu\u2019est-ce que c\u2019est \u00e9t\u00e9 ?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}],\"max_tokens\":8}",
+      "units_in": 32946
+    },
+    {
+      "name": "a-body-with-no-image-is-its-bytes",
+      "why": "Nothing to take off and nothing to add.",
+      "body": "{\"model\":\"org/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}",
+      "units_in": 80
     }
   ]
 }

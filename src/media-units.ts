@@ -77,7 +77,8 @@ export const MEDIA_UNITS = {
       "input_video",
       "file",
       "input_file"
-    ]
+    ],
+    "inline_data": "data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]*={0,2}"
   },
   "frames": {
     "21:9": {

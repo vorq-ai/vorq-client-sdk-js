@@ -16,6 +16,16 @@ Every release bumps the patch version (`0.2.0`, `0.2.1`, …), so the `^0.2.0` r
 `npm install` records picks up each one. A breaking change bumps the minor (`0.3.0`), which a
 `^0.2.x` range does not take.
 
+## [0.4.4] — 2026-12-21
+
+### Changed
+
+- A sync call's input units no longer count the inline data of a user message's images:
+  `units_in` is the body's bytes as sent, plus the per-image units, less the inline base64 data
+  URL of each `image_url` part, `image_url.url`, in a user message's content. Image data
+  anywhere else or in any other spelling stays counted as bytes. The signed `cap` for a call carrying such images drops to match the endpoint's lock. A
+  job's `units_in` is unchanged.
+
 ## [0.4.3] — 2026-12-21
 
 ### Changed

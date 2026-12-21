@@ -42,7 +42,7 @@ import { wallNow } from "./clock.js";
 import { toBase64, toHex } from "./crypto/bytes.js";
 import { JobFailed, TopUpRequired, TransportError, ValidationError, VorqError } from "./errors.js";
 import { endCause } from "./jobs.js";
-import { TEXT_IMAGE_UNITS, textImageCount } from "./media.js";
+import { TEXT_IMAGE_UNITS, textImageCount, userImageData } from "./media.js";
 import { MEDIA_UNITS } from "./media-units.js";
 import { parseUsd } from "./money.js";
 import { own } from "./own.js";
@@ -929,10 +929,10 @@ const SYNC_CEILING_KEYS = ["max_tokens", "max_completion_tokens"] as const;
 
 /**
  * The most one call can debit, fee included: what the endpoint's hold locks
- * for it. The units are the ones the endpoint holds: `units_in` is the body's
- * bytes as sent plus `TEXT_IMAGE_UNITS` per image part, `units_out` is
- * `max_tokens`, else `max_completion_tokens`, else the shared table's default.
- * The lock is `capFor` at the sync ask plus the protocol fee on it, floored.
+ * for it. The units are the ones the endpoint holds: `units_in` is
+ * `syncUnitsIn`, `units_out` is `max_tokens`, else `max_completion_tokens`,
+ * else the shared table's default. The lock is `capFor` at the sync ask plus
+ * the protocol fee on it, floored.
  */
 function callCap(endpoint: SyncEndpoint, body: Uint8Array): bigint {
   let call: unknown;
@@ -957,10 +957,20 @@ function callCap(endpoint: SyncEndpoint, body: Uint8Array): bigint {
   const cap = capFor({
     rateIn: parseUsd(endpoint.rateIn, endpoint.chain.decimals),
     rateOut: parseUsd(endpoint.rateOut, endpoint.chain.decimals),
-    unitsIn: body.length + TEXT_IMAGE_UNITS * textImageCount(call),
+    unitsIn: syncUnitsIn(body, call),
     unitsOut: ceilings.find((value) => value !== undefined) ?? MEDIA_UNITS.defaults.units_out,
   });
   return cap + (cap * BigInt(endpoint.chain.feeBps)) / 10000n;
+}
+
+/**
+ * A sync call's `units_in`: the body's bytes as sent, plus `TEXT_IMAGE_UNITS`
+ * per image part at any depth, minus the inline data of a user message's
+ * `image_url` parts (`userImageData`). `call` is `body` parsed. Exported for
+ * the shared `sync_cases`.
+ */
+export function syncUnitsIn(body: Uint8Array, call: unknown): number {
+  return body.length + TEXT_IMAGE_UNITS * textImageCount(call) - userImageData(call);
 }
 
 /**

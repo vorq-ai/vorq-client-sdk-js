@@ -543,6 +543,32 @@ describe("syncFetch with a key", () => {
     expect(await recoverCall(stub.seen[0]!.payment!)).toBe(signer.address);
   });
 
+  it("prices an inline image at its image ceiling, not its base64 bytes", async () => {
+    const stub = endpoint();
+    const { signer } = countingSigner();
+    const openai = openaiOver(syncFetch(ENDPOINT, { signer, fetch: stub.fetch }));
+    const data = `data:image/png;base64,${"A".repeat(4096)}`;
+    const stream = await openai.chat.completions.create({
+      model: "m",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "what is this?" },
+            { type: "image_url", image_url: { url: data } },
+          ],
+        },
+      ],
+      stream: true,
+    });
+    for await (const _chunk of stream) void _chunk;
+    const sent = stub.seen[0]!.body;
+    expect(new TextDecoder().decode(sent)).toContain(data);
+    const lock = lockOf(sent.length - data.length + TEXT_IMAGE_UNITS, MEDIA_UNITS.defaults.units_out);
+    expect(decode(stub.seen[0]!.payment!).accepted.amount).toBe(String(lock));
+    expect(await recoverCall(stub.seen[0]!.payment!)).toBe(signer.address);
+  });
+
   it("measures a body handed in as a Request or a stream, and sends the bytes it measured", async () => {
     const stub = endpoint();
     const { signer } = countingSigner();

@@ -151,7 +151,7 @@ Every request with a body gets a `PAYMENT-SIGNATURE` header carrying a typed
 | --- | --- |
 | `owner` | The wallet. |
 | `provider` | `endpoint.providerId`, so no other provider can use the header. |
-| `cap` | The most the call may debit, fee included: the endpoint's lock for this body, priced at `rateIn` per input unit (the body's bytes as sent, plus the shared table's per-image units) and `rateOut` per output unit (`max_tokens`, else `max_completion_tokens`, else 4096), plus `feeBps`. |
+| `cap` | The most the call may debit, fee included: the endpoint's lock for this body, priced at `rateIn` per input unit (the body's bytes as sent, plus the shared table's per-image units, less the inline base64 data URL of each `image_url` part, `image_url.url`, in a user message's content) and `rateOut` per output unit (`max_tokens`, else `max_completion_tokens`, else 4096), plus `feeBps`. |
 | `expiry` | A key wallet: now plus `endpoint.consentSecs` (72 hours) less 120 s, so a clock up to 180 s off either way is accepted. A session: the session's expiry. Unix seconds. |
 | `nonce` | 32 random bytes, fresh per request; the coordinator accepts it once. |
 

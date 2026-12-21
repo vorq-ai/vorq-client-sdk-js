@@ -340,6 +340,7 @@ export const TEXT_IMAGE_UNITS: number = TEXT_IMAGES.units_each;
 
 const IMAGE_TYPES: readonly string[] = TEXT_IMAGES.types;
 const REFUSED_TYPES: readonly string[] = TEXT_IMAGES.refused_types;
+const INLINE_DATA = new RegExp(`^(?:${TEXT_IMAGES.inline_data})$`);
 
 /**
  * The image parts a text request carries, each priced at `TEXT_IMAGE_UNITS`.
@@ -374,6 +375,31 @@ export function textImageCount(input: unknown): number {
     throw invalid(`the request carries ${count} images; at most ${caps.text_images} are priced`);
   }
   return count;
+}
+
+/**
+ * The length of the inline data of the image parts a user message carries: the
+ * parts that are elements of the `content` list of a `messages` element whose
+ * `role` is `user`, typed `image_url` with an object as `image_url`, the one
+ * place and the one spelling a chat backend decodes an image from. A part's
+ * inline data is `image_url.url`, and only when the whole string matches the
+ * table's `inline_data`: an ASCII base64 data URL of an image, so its length is
+ * its bytes. A sync call takes this off its body's bytes.
+ */
+export function userImageData(call: unknown): number {
+  let total = 0;
+  const messages = isRecord(call) ? own(call, "messages") : undefined;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!isRecord(message) || own(message, "role") !== "user") continue;
+    const content = own(message, "content");
+    for (const part of Array.isArray(content) ? content : []) {
+      if (!isRecord(part) || own(part, "type") !== "image_url") continue;
+      const ref = own(part, "image_url");
+      const url = isRecord(ref) ? own(ref, "url") : undefined;
+      if (typeof url === "string" && INLINE_DATA.test(url)) total += url.length;
+    }
+  }
+  return total;
 }
 
 /**
